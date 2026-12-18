@@ -27,7 +27,7 @@ func (c *Client) GetJobLog(ctx context.Context, repo string, jobID int64) ([]byt
 	if err != nil {
 		return nil, fmt.Errorf("取 job %d 日志: %w", jobID, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("取 job %d 日志: HTTP %d", jobID, resp.StatusCode)
 	}

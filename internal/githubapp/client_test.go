@@ -27,10 +27,10 @@ func TestListRunsPaginatesLinkHeader(t *testing.T) {
 		}
 		if r.URL.Query().Get("page") == "" || r.URL.Query().Get("page") == "1" {
 			w.Header().Set("Link", `<`+srvBase(r)+`/repos/a/b/actions/runs?per_page=100&page=2>; rel="next"`)
-			w.Write([]byte(`{"total_count":3,"workflow_runs":[{"id":1,"created_at":"2026-11-18T00:00:00Z","run_attempt":1,"run_started_at":"2026-11-18T00:00:05Z"},{"id":2,"created_at":"2026-11-19T00:00:00Z","run_attempt":2,"run_started_at":"2026-11-19T02:00:00Z"}]}`))
+			writeTestResponse(t, w, []byte(`{"total_count":3,"workflow_runs":[{"id":1,"created_at":"2026-11-18T00:00:00Z","run_attempt":1,"run_started_at":"2026-11-18T00:00:05Z"},{"id":2,"created_at":"2026-11-19T00:00:00Z","run_attempt":2,"run_started_at":"2026-11-19T02:00:00Z"}]}`))
 			return
 		}
-		w.Write([]byte(`{"total_count":3,"workflow_runs":[{"id":3,"created_at":"2026-11-20T00:00:00Z"}]}`))
+		writeTestResponse(t, w, []byte(`{"total_count":3,"workflow_runs":[{"id":3,"created_at":"2026-11-20T00:00:00Z"}]}`))
 	}))
 	defer srv.Close()
 
@@ -57,7 +57,7 @@ func TestListRunsSinceParam(t *testing.T) {
 	var gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotQuery = r.URL.RawQuery
-		w.Write([]byte(`{"total_count":0,"workflow_runs":[]}`))
+		writeTestResponse(t, w, []byte(`{"total_count":0,"workflow_runs":[]}`))
 	}))
 	defer srv.Close()
 
@@ -85,7 +85,7 @@ func TestListJobsParses(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
-		w.Write([]byte(`{"jobs":[
+		writeTestResponse(t, w, []byte(`{"jobs":[
 			{"id":1,"name":"test","status":"in_progress","created_at":"2026-11-20T01:00:00Z","started_at":"2026-11-20T01:03:00Z","runner_name":"cirunner-team2-ci-sgp1-01"},
 			{"id":2,"name":"lint","status":"queued","created_at":"2026-11-20T01:00:00Z"}
 		]}`))
@@ -112,7 +112,7 @@ func TestListJobsParses(t *testing.T) {
 func TestAPIErrorSurfaces(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
-		w.Write([]byte(`{"message":"rate limit"}`))
+		writeTestResponse(t, w, []byte(`{"message":"rate limit"}`))
 	}))
 	defer srv.Close()
 
@@ -129,4 +129,11 @@ func srvBase(r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
+}
+
+func writeTestResponse(t *testing.T, w http.ResponseWriter, body []byte) {
+	t.Helper()
+	if _, err := w.Write(body); err != nil {
+		t.Errorf("写测试响应失败: %v", err)
+	}
 }

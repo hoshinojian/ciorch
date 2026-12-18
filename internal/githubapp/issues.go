@@ -57,8 +57,7 @@ func (c *Client) doBody(ctx context.Context, repo, method, path string, in, out 
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", method, path, err)
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
+		raw, rerr := readJSONResponse(resp.Body, 1<<20)
 		if rerr != nil {
 			return rerr
 		}

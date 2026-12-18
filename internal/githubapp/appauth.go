@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -138,8 +137,7 @@ func (a *AppAuth) appCall(ctx context.Context, method, path string, out any) err
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := readJSONResponse(resp.Body, 1<<20)
 	if err != nil {
 		return err
 	}

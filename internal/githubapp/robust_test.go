@@ -23,7 +23,7 @@ func TestRetryOn5xx(t *testing.T) {
 			w.WriteHeader(503)
 			return
 		}
-		w.Write([]byte(`{"total_count":0,"workflow_runs":[]}`))
+		writeTestResponse(t, w, []byte(`{"total_count":0,"workflow_runs":[]}`))
 	}))
 	defer srv.Close()
 	c := NewClient("TESTTOKEN123456", WithBaseURL(srv.URL), WithRetryBackoff(0, 0))
@@ -60,7 +60,7 @@ func TestETagCacheConcurrentRepos(t *testing.T) {
 	var n int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", fmt.Sprintf(`"%d"`, atomic.AddInt64(&n, 1)))
-		w.Write([]byte(`{"total_count":0,"runners":[]}`))
+		writeTestResponse(t, w, []byte(`{"total_count":0,"runners":[]}`))
 	}))
 	defer srv.Close()
 	c := NewClient("TESTTOKEN123456", WithBaseURL(srv.URL), WithRetryBackoff(0, 0))
@@ -88,7 +88,7 @@ func TestETag304UsesCache(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&calls, 1) == 1 {
 			w.Header().Set("ETag", `"abc"`)
-			w.Write([]byte(`{"total_count":1,"workflow_runs":[{"id":7,"created_at":"2026-11-20T11:00:00Z"}]}`))
+			writeTestResponse(t, w, []byte(`{"total_count":1,"workflow_runs":[{"id":7,"created_at":"2026-11-20T11:00:00Z"}]}`))
 			return
 		}
 		if r.Header.Get("If-None-Match") == `"abc"` {
@@ -96,7 +96,7 @@ func TestETag304UsesCache(t *testing.T) {
 			w.WriteHeader(304) // not modified
 			return
 		}
-		w.Write([]byte(`{"total_count":9}`))
+		writeTestResponse(t, w, []byte(`{"total_count":9}`))
 	}))
 	defer srv.Close()
 	c := NewClient("TESTTOKEN123456", WithBaseURL(srv.URL))
@@ -127,7 +127,7 @@ func Test429RetryAfter(t *testing.T) {
 			w.WriteHeader(429)
 			return
 		}
-		w.Write([]byte(`{"runners":[]}`))
+		writeTestResponse(t, w, []byte(`{"runners":[]}`))
 	}))
 	defer srv.Close()
 	c := NewClient("TESTTOKEN123456", WithBaseURL(srv.URL), WithRetryBackoff(0))
@@ -147,7 +147,7 @@ func Test429RetryAfter(t *testing.T) {
 func TestRateRemainingExposed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-RateLimit-Remaining", "42")
-		w.Write([]byte(`{"runners":[]}`))
+		writeTestResponse(t, w, []byte(`{"runners":[]}`))
 	}))
 	defer srv.Close()
 	c := NewClient("TESTTOKEN123456", WithBaseURL(srv.URL))
@@ -163,7 +163,7 @@ func TestRateRemainingExposed(t *testing.T) {
 // （{"id","name"}），按 []string 解析会在一有 runner 注册时炸掉 runners 路。
 func TestListRunnersLabelsAreObjects(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"runners":[{"id":42,"name":"ci-nms-team2-ci-sgp1-01","status":"online","busy":false,"labels":[{"id":1,"name":"self-hosted"},{"id":2,"name":"ci"}]}]}`))
+		writeTestResponse(t, w, []byte(`{"runners":[{"id":42,"name":"ci-nms-team2-ci-sgp1-01","status":"online","busy":false,"labels":[{"id":1,"name":"self-hosted"},{"id":2,"name":"ci"}]}]}`))
 	}))
 	defer srv.Close()
 	c := NewClient("TESTTOKEN123456", WithBaseURL(srv.URL))
@@ -190,7 +190,7 @@ func TestUsageStats(t *testing.T) {
 			w.WriteHeader(304)
 			return
 		}
-		w.Write([]byte(`{"runners":[]}`))
+		writeTestResponse(t, w, []byte(`{"runners":[]}`))
 	}))
 	defer srv.Close()
 	c := NewClient("TESTTOKEN123456", WithBaseURL(srv.URL))
@@ -221,5 +221,92 @@ func TestUsageStats(t *testing.T) {
 	}
 	if u3 := c.Usage(); u3.Requests != 0 || u3.NotModified != 0 || u3.RemainingStart != -1 {
 		t.Fatalf("Swap 后应清零: %+v", u3)
+	}
+}
+
+func TestETagBoundAndInvalidation(t *testing.T) {
+	var conditional atomic.Int32
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") != "" {
+			conditional.Add(1)
+		}
+		if r.URL.Path != "/changed" || calls.Add(1) == 1 {
+			w.Header().Set("ETag", `"v1"`)
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	c := NewClient("test", WithBaseURL(srv.URL))
+	get := func(path string) {
+		t.Helper()
+		if _, _, err := c.fetch(t.Context(), "o/r", path, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		get("changed")
+	}
+	if conditional.Load() != 1 {
+		t.Errorf("未带 ETag 的新响应应使旧缓存失效: %d", conditional.Load())
+	}
+	for i := 0; i < 257; i++ {
+		get(fmt.Sprintf("page/%d", i))
+		if i == 255 {
+			get("page/0")
+		}
+	}
+	before := conditional.Load()
+	get("page/0")
+	get("page/1")
+	if conditional.Load()-before != 1 {
+		t.Error("缓存应保留最近访问的项，并淘汰最久未用页面")
+	}
+}
+
+func TestUnexpected304FailsClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(304) }))
+	defer srv.Close()
+	c := NewClient("test", WithBaseURL(srv.URL))
+	zeroSleep(c)
+	if _, _, err := c.fetch(t.Context(), "o/r", "runners", ""); err == nil {
+		t.Fatal("无缓存的 304 不是一次成功观察")
+	}
+}
+
+func TestETagCacheAccountsForBackingArrays(t *testing.T) {
+	var cache etagCache
+	cache.put(etagEntry{url: "old", etag: "a", body: make([]byte, 1, maxETagBytes-100)})
+	cache.put(etagEntry{url: "new", etag: "b", body: make([]byte, 200)})
+	if cache.get("old").etag != "" || cache.get("new").etag != "b" {
+		t.Fatal("缓存应按驻留字节淘汰")
+	}
+	cache.put(etagEntry{url: "new"})
+	if cache.bytes != 0 || cache.recent.Len() != 0 {
+		t.Fatal("移除时应释放计数")
+	}
+}
+
+func TestLowQuotaByRepoAndReset(t *testing.T) {
+	now := time.Unix(1000, 0)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remaining := "99"
+		if r.URL.Path == "/repos/a/two/actions/runners" {
+			remaining = "100"
+		}
+		w.Header().Set("X-RateLimit-Remaining", remaining)
+		w.Header().Set("X-RateLimit-Limit", "1000")
+		w.Header().Set("X-RateLimit-Reset", "1060")
+		writeTestResponse(t, w, []byte("{\"runners\":[]}"))
+	}))
+	defer srv.Close()
+	c := NewClient("placeholder", WithBaseURL(srv.URL))
+	for _, repo := range []string{"a/one", "a/two"} {
+		if _, err := c.ListRunners(t.Context(), repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !c.LowQuota("a/one", now) || c.LowQuota("a/two", now) || c.LowQuota("a/one", now.Add(time.Minute)) || c.LowQuota("a/unknown", now) {
+		t.Fatal("低余量条件需按仓隔离，严格小于 10%，重置后失效")
 	}
 }

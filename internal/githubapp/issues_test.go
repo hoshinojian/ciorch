@@ -12,7 +12,7 @@ import (
 
 // fakeGH 是最小 GitHub 事故 API 假服务器（只在内存里记账）。
 type fakeGH struct {
-	mu        chan struct{} // 简单互斥（测试单协程，实际不用锁）
+	t         *testing.T
 	issues    map[int64]*fakeIssue
 	nextNum   int64
 	labels    map[string]bool
@@ -43,12 +43,19 @@ func (f *fakeGH) handler(w http.ResponseWriter, r *http.Request) {
 		for name := range f.labels {
 			out = append(out, map[string]any{"name": name, "color": "5319e7"})
 		}
-		json.NewEncoder(w).Encode(out)
+
+		if err := json.NewEncoder(w).Encode(out); err != nil {
+			f.t.Errorf("写测试 JSON: %v", err)
+		}
 	case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/labels":
 		var in struct {
 			Name string `json:"name"`
 		}
-		json.NewDecoder(r.Body).Decode(&in)
+
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if f.labels[in.Name] {
 			w.WriteHeader(422) // already_exists
 			return
@@ -78,50 +85,78 @@ func (f *fakeGH) handler(w http.ResponseWriter, r *http.Request) {
 				out = append(out, map[string]any{"number": is.number, "title": is.title, "state": is.state})
 			}
 		}
-		json.NewEncoder(w).Encode(out)
-	case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues":
-		var in struct {
-			Title, Body string `json:",omitempty"`
+
+		if err := json.NewEncoder(w).Encode(out); err != nil {
+			f.t.Errorf("写测试 JSON: %v", err)
 		}
+	case r.Method == http.MethodPost && r.URL.Path == "/repos/o/r/issues":
 		var full struct {
 			Title  string   `json:"title"`
 			Body   string   `json:"body"`
 			Labels []string `json:"labels"`
 		}
-		json.NewDecoder(r.Body).Decode(&full)
-		_ = in
+
+		if err := json.NewDecoder(r.Body).Decode(&full); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		f.nextNum++
 		is := &fakeIssue{number: f.nextNum, title: full.Title, body: full.Body, state: "open", labels: full.Labels}
 		f.issues[is.number] = is
-		json.NewEncoder(w).Encode(map[string]any{"number": is.number, "title": is.title, "state": "open", "html_url": fmt.Sprintf("https://gh/o/r/issues/%d", is.number)})
+
+		if err := json.NewEncoder(w).Encode(map[string]any{"number": is.number, "title": is.title, "state": "open", "html_url": fmt.Sprintf("https://gh/o/r/issues/%d", is.number)}); err != nil {
+			f.t.Errorf("写测试 JSON: %v", err)
+		}
 	case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/issues/"):
 		var in struct {
 			State string `json:"state"`
 		}
-		json.NewDecoder(r.Body).Decode(&in)
+
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		num := int64(0)
-		fmt.Sscanf(r.URL.Path, "/repos/o/r/issues/%d", &num)
+
+		if _, err := fmt.Sscanf(r.URL.Path, "/repos/o/r/issues/%d", &num); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		f.issues[num].state = in.State
 		w.WriteHeader(200)
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
 		var in struct {
 			Body string `json:"body"`
 		}
-		json.NewDecoder(r.Body).Decode(&in)
+
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		num := int64(0)
-		fmt.Sscanf(strings.TrimSuffix(r.URL.Path, "/comments"), "/repos/o/r/issues/%d", &num)
+
+		if _, err := fmt.Sscanf(strings.TrimSuffix(r.URL.Path, "/comments"), "/repos/o/r/issues/%d", &num); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		f.comments[num] = append(f.comments[num], in.Body)
 		w.WriteHeader(201)
 	case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/labels") && strings.Contains(r.URL.Path, "/issues/"):
 		var in struct {
 			Labels []string `json:"labels"`
 		}
-		json.NewDecoder(r.Body).Decode(&in)
-		num := int64(0)
-		fmt.Sscanf(r.URL.Path, "/repos/o/r/issues/%d/labels", &num)
-		for _, l := range in.Labels {
-			f.issues[num].labels = append(f.issues[num].labels, l)
+
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
+		num := int64(0)
+
+		if _, err := fmt.Sscanf(r.URL.Path, "/repos/o/r/issues/%d/labels", &num); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.issues[num].labels = append(f.issues[num].labels, in.Labels...)
 		w.WriteHeader(200)
 	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/logs"):
 		if f.failLogOn {
@@ -130,10 +165,14 @@ func (f *fakeGH) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Redirect(w, r, "/download/log.txt", http.StatusFound)
 	case r.Method == http.MethodGet && r.URL.Path == "/download/log.txt":
-		w.Write(f.logBytes)
+		writeTestResponse(f.t, w, f.logBytes)
 	case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/rerun-failed-jobs"):
 		var runID int64
-		fmt.Sscanf(r.URL.Path, "/repos/o/r/actions/runs/%d/rerun-failed-jobs", &runID)
+
+		if _, err := fmt.Sscanf(r.URL.Path, "/repos/o/r/actions/runs/%d/rerun-failed-jobs", &runID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		f.rerunRuns = append(f.rerunRuns, runID)
 		w.WriteHeader(201)
 	default:
@@ -142,6 +181,7 @@ func (f *fakeGH) handler(w http.ResponseWriter, r *http.Request) {
 }
 
 func newIssueClient(t *testing.T, f *fakeGH) *Client {
+	f.t = t
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(f.handler))
 	t.Cleanup(srv.Close)

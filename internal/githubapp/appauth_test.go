@@ -60,22 +60,22 @@ func TestAppAuthTokenFlow(t *testing.T) {
 	key := testKey(t)
 	var installs, mints int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/repos/a/b/installation":
+		switch r.URL.Path {
+		case "/repos/a/b/installation":
 			// JWT 验签（用公钥验证 Authorization 里的 JWT）
 			if !verifyAuthJWT(t, r, key) {
 				w.WriteHeader(401)
 				return
 			}
 			atomic.AddInt32(&installs, 1)
-			w.Write([]byte(`{"id":77}`))
-		case r.URL.Path == "/app/installations/77/access_tokens":
+			writeTestResponse(t, w, []byte(`{"id":77}`))
+		case "/app/installations/77/access_tokens":
 			if !verifyAuthJWT(t, r, key) {
 				w.WriteHeader(401)
 				return
 			}
 			atomic.AddInt32(&mints, 1)
-			w.Write([]byte(`{"token":"ghs_INSTALLTOKEN_12345","expires_at":"2026-11-21T13:00:00Z"}`))
+			writeTestResponse(t, w, []byte(`{"token":"ghs_INSTALLTOKEN_12345","expires_at":"2026-11-21T13:00:00Z"}`))
 		default:
 			w.WriteHeader(404)
 		}
@@ -155,15 +155,15 @@ func TestAppClient401Retries(t *testing.T) {
 				w.WriteHeader(401)
 				return
 			}
-			w.Write([]byte(`{"id":77}`))
+			writeTestResponse(t, w, []byte(`{"id":77}`))
 		case "/app/installations/77/access_tokens":
-			w.Write([]byte(`{"token":"ghs_T` + string('A'+byte(n)) + `XXXXXXXXXXXX","expires_at":"2026-11-21T23:00:00Z"}`))
+			writeTestResponse(t, w, []byte(`{"token":"ghs_T`+string('A'+byte(n))+`XXXXXXXXXXXX","expires_at":"2026-11-21T23:00:00Z"}`))
 		case "/repos/a/b/actions/runners":
 			if tok == "Bearer gs_STALE" && n <= 1 {
 				w.WriteHeader(401) // 首次：缓存里的旧 token 失效
 				return
 			}
-			w.Write([]byte(`{"runners":[]}`))
+			writeTestResponse(t, w, []byte(`{"runners":[]}`))
 		default:
 			w.WriteHeader(404)
 		}

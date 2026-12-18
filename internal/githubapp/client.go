@@ -35,16 +35,17 @@ type Client struct {
 	// 限流感知。Sleep 与退避可注入（测试）。
 	sleep         func(ctx context.Context, d time.Duration) error
 	bo            []time.Duration // 重试退避序列（默认 0.5s、1.5s）
-	etagMu        sync.Mutex      // daemon 每仓一个 goroutine 共用本 Client
-	etags         map[string]etagEntry
+	etags         etagCache
 	rateMu        sync.Mutex
-	rateRemaining int // 最近一次响应的 X-RateLimit-Remaining（-1=未知）
+	lowUntil      map[string]int64 // repo → 低余量窗口的重置时间（Unix 秒）
+	rateRemaining int              // 最近一次响应的 X-RateLimit-Remaining（-1=未知）
 
 	// 用量统计（§11 V3：304 次数 × Remaining 实际下降量 → 304 是否扣额度）
-	useMu        sync.Mutex
-	useRequests  int   // 发出的 HTTP 请求数（含重试/翻页）
-	useNotMod    int   // 304 响应数
-	useRemainWin []int // 窗口内观察到的 Remaining 序列（首尾取自这里）
+	useMu             sync.Mutex
+	useRequests       int // 发出的 HTTP 请求数（含重试/翻页）
+	useNotMod         int // 304 响应数
+	useFirst, useLast int
+	useSeen           bool // 只需首尾，不保存整小时的请求序列
 }
 
 // UsageStats 是一个统计窗口的用量快照。
@@ -67,7 +68,7 @@ func (c *Client) SwapUsage() UsageStats {
 	c.useMu.Lock()
 	defer c.useMu.Unlock()
 	u := c.usageLocked()
-	c.useRequests, c.useNotMod, c.useRemainWin = 0, 0, nil
+	c.useRequests, c.useNotMod, c.useSeen = 0, 0, false
 	return u
 }
 
@@ -81,9 +82,8 @@ func (c *Client) usageLocked() UsageStats {
 		RemainingStart: -1,
 		RemainingEnd:   remain,
 	}
-	if len(c.useRemainWin) > 0 {
-		u.RemainingStart = c.useRemainWin[0]
-		u.RemainingEnd = c.useRemainWin[len(c.useRemainWin)-1]
+	if c.useSeen {
+		u.RemainingStart, u.RemainingEnd = c.useFirst, c.useLast
 	}
 	return u
 }
@@ -96,15 +96,13 @@ func (c *Client) noteRequest(notModified bool, remainingSeen int) {
 		c.useNotMod++
 	}
 	if remainingSeen >= 0 {
-		c.useRemainWin = append(c.useRemainWin, remainingSeen)
+		if !c.useSeen {
+			c.useFirst = remainingSeen
+			c.useSeen = true
+		}
+		c.useLast = remainingSeen
 	}
 	c.useMu.Unlock()
-}
-
-type etagEntry struct {
-	etag string
-	body []byte
-	link string // 页间 Link rel="next"（304 复用缓存时仍可翻页）
 }
 
 // Option 定制客户端。
@@ -134,7 +132,6 @@ func NewAppClient(app *AppAuth, opts ...Option) *Client {
 		http:      &http.Client{Timeout: 15 * time.Second},
 		userAgent: "ciorch",
 		bo:        []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond},
-		etags:     map[string]etagEntry{},
 	}
 	c.sleep = func(ctx context.Context, d time.Duration) error {
 		select {
@@ -158,7 +155,6 @@ func NewClient(token string, opts ...Option) *Client {
 		http:          &http.Client{Timeout: 15 * time.Second},
 		userAgent:     "ciorch",
 		bo:            []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond},
-		etags:         map[string]etagEntry{},
 		rateRemaining: -1,
 	}
 	c.sleep = func(ctx context.Context, d time.Duration) error {
@@ -183,6 +179,20 @@ func (c *Client) RateRemaining() int {
 	return c.rateRemaining
 }
 
+// readJSONResponse 读完即关闭响应体，超过上限时拒绝截断的 JSON。
+// HTTP 响应体读完后的清理错误不应触发已成功写请求的重试。
+func readJSONResponse(body io.ReadCloser, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	_ = body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("GitHub 响应超过 %d 字节", limit)
+	}
+	return raw, nil
+}
+
 // fetch 是带重试/ETag/限流的 GET（§3.4.3）。返回 body 与 Link rel="next"
 // （304 时用缓存，含缓存的 link）。
 func (c *Client) fetch(ctx context.Context, repo, path, fullURL string) ([]byte, string, error) {
@@ -190,9 +200,7 @@ func (c *Client) fetch(ctx context.Context, repo, path, fullURL string) ([]byte,
 		fullURL = c.baseURL + "/" + path
 	}
 	backoff := append([]time.Duration(nil), c.bo...)
-	c.etagMu.Lock()
-	cached := c.etags[fullURL]
-	c.etagMu.Unlock()
+	cached := c.etags.get(fullURL)
 	token, terr := c.auth(ctx, repo)
 	if terr != nil {
 		return nil, "", fmt.Errorf("取认证 token: %w", terr)
@@ -217,19 +225,22 @@ func (c *Client) fetch(ctx context.Context, repo, path, fullURL string) ([]byte,
 			c.noteRequest(false, -1)
 			return result{}, false, err // 网络错误/超时 → 可重试
 		}
-		defer resp.Body.Close()
-		c.noteRateLimit(resp.Header)
+		c.noteRateLimit(repo, resp.Header)
 		rem := -1
 		if v, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Remaining")); err == nil {
 			rem = v
 		}
 		link := linkNext(resp.Header.Get("Link"))
 		if resp.StatusCode == http.StatusNotModified {
+			_ = resp.Body.Close()
+			if cached.etag == "" {
+				return result{}, true, fmt.Errorf("GET %s 收到 304 但没有本地缓存", path)
+			}
 			c.noteRequest(true, rem)
 			return result{body: cached.body, link: cached.link}, false, nil // 304 走缓存（无错误）
 		}
 		c.noteRequest(false, rem)
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		raw, rerr := readJSONResponse(resp.Body, 8<<20)
 		if rerr != nil {
 			return result{}, false, rerr
 		}
@@ -257,11 +268,7 @@ func (c *Client) fetch(ctx context.Context, repo, path, fullURL string) ([]byte,
 		if resp.StatusCode != http.StatusOK {
 			return result{noRetry: true}, true, fmt.Errorf("GET %s: HTTP %d", path, resp.StatusCode) // 4xx 不重试
 		}
-		if et := resp.Header.Get("ETag"); et != "" {
-			c.etagMu.Lock()
-			c.etags[fullURL] = etagEntry{etag: et, body: raw, link: link}
-			c.etagMu.Unlock()
-		}
+		c.etags.put(etagEntry{url: fullURL, etag: resp.Header.Get("ETag"), body: raw, link: link})
 		return result{body: raw, link: link}, true, nil
 	})
 	if err != nil {
@@ -295,7 +302,7 @@ func withRetry[T any](c *Client, ctx context.Context, backoff []time.Duration, a
 	return zero, err
 }
 
-func (c *Client) noteRateLimit(h http.Header) {
+func (c *Client) noteRateLimit(repo string, h http.Header) {
 	v := h.Get("X-RateLimit-Remaining")
 	if v == "" {
 		return
@@ -304,9 +311,30 @@ func (c *Client) noteRateLimit(h http.Header) {
 	if err != nil {
 		return
 	}
+	limit, errLimit := strconv.Atoi(h.Get("X-RateLimit-Limit"))
+	reset, errReset := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
 	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
 	c.rateRemaining = n
-	c.rateMu.Unlock()
+	if errLimit != nil || errReset != nil || limit <= 0 || n < 0 || reset <= 0 {
+		return
+	}
+	if n <= (limit-1)/10 {
+		if c.lowUntil == nil {
+			c.lowUntil = make(map[string]int64)
+		}
+		c.lowUntil[repo] = reset
+	} else {
+		delete(c.lowUntil, repo)
+	}
+}
+
+// LowQuota 按仓隔离限流信号。重置后即使没有收到新响应也恢复普通轮询。
+func (c *Client) LowQuota(repo string, now time.Time) bool {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	until, ok := c.lowUntil[repo]
+	return ok && now.Unix() < until
 }
 
 func parseRetryAfter(v string) time.Duration {
@@ -456,8 +484,7 @@ func (c *Client) do(ctx context.Context, repo, method, path string, out any) err
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", method, path, err)
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
+		raw, rerr := readJSONResponse(resp.Body, 1<<20)
 		if rerr != nil {
 			return rerr
 		}
