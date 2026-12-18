@@ -20,8 +20,8 @@ func deps(secret string) Deps {
 		Repos:         map[string]bool{"hoshinojian/nms": true},
 		Cache:         observe.NewJobCache(),
 		Trigger:       func(repo string) {},
-		PollIdle:      60 * time.Second,
-		StatusToken:   "STATUSTOKEN123456",
+
+		StatusToken: "STATUSTOKEN123456",
 	}
 }
 
@@ -88,7 +88,7 @@ func TestWebhookWhitelistAndCache(t *testing.T) {
 
 	// 白名单：缓存 + 触发
 	rec = postWebhook(t, h, "workflow_job", "s",
-		[]byte(`{"repository":{"full_name":"hoshinojian/nms"},"workflow_job":{"id":42,"run_id":7,"status":"queued","labels":["self-hosted","ci"],"created_at":"2026-11-21T12:00:00Z"}}`))
+		[]byte(`{"repository":{"full_name":"hoshinojian/nms"},"workflow_job":{"id":42,"run_id":7,"run_attempt":2,"status":"queued","labels":["self-hosted","ci"],"created_at":"2026-11-21T12:00:00Z"}}`))
 	if rec.Code != 200 {
 		t.Fatalf("白名单应 200: %d", rec.Code)
 	}
@@ -96,7 +96,7 @@ func TestWebhookWhitelistAndCache(t *testing.T) {
 		t.Fatalf("应触发该仓: %v", triggered)
 	}
 	snap := d.Cache.Snapshot(time.Now(), "hoshinojian/nms")
-	if len(snap) != 1 || snap[0].Job.ID != 42 || snap[0].Job.Status != "queued" || snap[0].Repo != "hoshinojian/nms" {
+	if len(snap) != 1 || snap[0].Job.ID != 42 || snap[0].RunAttempt != 2 || snap[0].Job.Status != "queued" || snap[0].Repo != "hoshinojian/nms" {
 		t.Fatalf("缓存不对（须记来源仓）: %+v", snap)
 	}
 }
@@ -153,9 +153,9 @@ func TestWebhookPingAndIssues(t *testing.T) {
 // healthz：新鲜 200；过期 503；未就绪 503。
 func TestHealthz(t *testing.T) {
 	// New 按值收 Deps：先设字段再构造
-	mk := func(lastOK func() time.Time) http.Handler {
+	mk := func(deadline func() time.Time) http.Handler {
 		d := deps("s")
-		d.LastOK = lastOK
+		d.HealthDeadline = deadline
 		return New(d)
 	}
 
@@ -168,13 +168,13 @@ func TestHealthz(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	mk(func() time.Time { return time.Now().Add(-time.Minute) }).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	mk(func() time.Time { return time.Now().Add(time.Minute) }).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != 200 {
 		t.Fatalf("新鲜应 200: %d", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()
-	mk(func() time.Time { return time.Now().Add(-4 * time.Minute) }).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil)) // >3×60s
+	mk(func() time.Time { return time.Now().Add(-4 * time.Minute) }).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != 503 {
 		t.Fatalf("过期应 503: %d", rec.Code)
 	}

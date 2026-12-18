@@ -38,10 +38,8 @@ type Deps struct {
 	Trigger func(repo string)
 	// OnIssueClosed 带标签 issue 关闭通知（阶段 5 接事故模块；nil=只记日志）。
 	OnIssueClosed func(repo string, number int)
-	// LastOK 返回最近一次全仓 reconcile 成功时刻（/healthz 判据）。
-	LastOK func() time.Time
-	// PollIdle 是空闲轮询间隔（healthz 阈值 = 3×PollIdle）。
-	PollIdle time.Duration
+	// HealthDeadline 返回所有仓都健康的截止时刻。零值表示尚未就绪。
+	HealthDeadline func() time.Time
 	// StatusBody 返回 /status 的 JSON 载荷。
 	StatusBody func() any
 	// StatusToken 是 /status 的 Bearer token。
@@ -120,6 +118,7 @@ type wfJobEvent struct {
 	WorkflowJob struct {
 		ID         int64     `json:"id"`
 		RunID      int64     `json:"run_id"`
+		RunAttempt int       `json:"run_attempt"`
 		Status     string    `json:"status"`
 		Labels     []string  `json:"labels"`
 		CreatedAt  time.Time `json:"created_at"`
@@ -142,7 +141,7 @@ func (d *Deps) handleWorkflowJob(w http.ResponseWriter, body []byte) {
 	}
 	if d.Cache != nil {
 		d.Cache.Put(observe.JobCacheEntry{
-			Repo: repo,
+			Repo: repo, RunAttempt: ev.WorkflowJob.RunAttempt,
 			Job: observe.Job{
 				ID: ev.WorkflowJob.ID, RunID: ev.WorkflowJob.RunID,
 				Status: ev.WorkflowJob.Status, Labels: ev.WorkflowJob.Labels,
@@ -225,29 +224,29 @@ func (d *Deps) handleIssues(w http.ResponseWriter, body []byte) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// handleHealthz：最近一次全仓 reconcile 成功距今 < 3×PollIdle → 200 ok；
+// handleHealthz 检查各仓最近的完整观察是否仍在有效期内，
 // 否则 503 + 原因（不泄露细节）。
 func (d *Deps) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	if d.LastOK == nil {
+	if d.HealthDeadline == nil {
 		http.Error(w, "not ready", http.StatusServiceUnavailable)
 		return
 	}
-	last := d.LastOK()
-	if last.IsZero() {
+	until := d.HealthDeadline()
+	if until.IsZero() {
 		http.Error(w, "not ready", http.StatusServiceUnavailable)
 		return
 	}
-	if time.Since(last) > 3*d.PollIdle {
+	if time.Now().After(until) {
 		http.Error(w, "stale", http.StatusServiceUnavailable)
 		return
 	}
-	fmt.Fprintln(w, "ok")
+	_, _ = fmt.Fprintln(w, "ok")
 }
 
 // handleStatus：Bearer token 鉴权后返回 StatusBody JSON。
 func (d *Deps) handleStatus(w http.ResponseWriter, r *http.Request) {
 	auth := r.Header.Get("Authorization")
-	if auth != "Bearer "+d.StatusToken || d.StatusToken == "" {
+	if d.StatusToken == "" || !hmac.Equal([]byte(auth), []byte("Bearer "+d.StatusToken)) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

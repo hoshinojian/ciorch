@@ -1,5 +1,4 @@
 // ciorch 是 CI 执行面编排器（设计见 docs/REDESIGN.md）。
-// 阶段 1 仅提供 stats 子命令：对配置仓输出排队等待/冷启代理/run 总时长基线报告。
 package main
 
 import (
@@ -115,7 +114,7 @@ func run(args []string) error {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `ciorch — CI 执行面编排器（阶段 2）
+	fmt.Fprint(os.Stderr, `ciorch — CI 执行面编排器
 
 用法:
   ciorch [-config path] stats [-repo owner/name] [-since 7d] [-token <tok>]
@@ -159,7 +158,7 @@ func (e incidentEvidence) Obs(repo string) (observe.Obs, bool) {
 }
 
 func (e incidentEvidence) RepoState(repo string) decide.RepoState {
-	return e.eng.StatesSnapshot()[repo]
+	return e.eng.RepoSnapshot(repo)
 }
 
 func (e incidentEvidence) MachineDiag(ctx context.Context, repo, machineName string) json.RawMessage {
@@ -204,7 +203,7 @@ func (e incidentEvidence) RerunnableRuns(ctx context.Context, repo string) map[i
 	}
 	checked := 0
 	for _, r := range runs {
-		if checked >= 5 { // 证据采集的确定性上限（日志拉取较贵）
+		if ctx.Err() != nil || checked >= 5 { // 证据采集的确定性上限（日志拉取较贵）
 			break
 		}
 		if r.Status != "completed" {
@@ -221,7 +220,7 @@ func (e incidentEvidence) RerunnableRuns(ctx context.Context, repo string) map[i
 			checked++
 			raw, err := e.gh.GetJobLog(ctx, repo, j.ID)
 			if err != nil {
-				continue
+				break // 下载失败也算一次，不再尝试同一个 run 的其他 job
 			}
 			tail := string(raw)
 			if len(tail) > 64<<10 {
@@ -296,7 +295,9 @@ func wiring(cfg *config.Config, token string, readOnly bool) (*runtime, error) {
 	rt.collector = &observe.Collector{GH: rt.gh, PoolOf: rt.poolOf, Cache: observe.NewJobCache()}
 	rt.engine = engine.New(cfg, rt.gh, rt.providers, rt.poolOf, sshx{keyFile: cfg.SSHPrivateKeyFile}, engine.CloudInitRenderer{Agent: cfg.MachineAgent}, log.Default())
 	rt.engine.SetCollector(rt.collector)
-	rt.incidents = wireIncidents(cfg, rt)
+	incidentCfg := *cfg
+	incidentCfg.StateDir = cfg.RuntimeDir(readOnly)
+	rt.incidents = wireIncidents(&incidentCfg, rt)
 	rt.incidents.DryRun = readOnly
 	return rt, nil
 }
@@ -305,7 +306,10 @@ func wiring(cfg *config.Config, token string, readOnly bool) (*runtime, error) {
 // 事故照常开 issue/安静恢复）+ 执行面 + 证据源；接 engine 的 OnIncident/OnRemedy。
 func wireIncidents(cfg *config.Config, rt *runtime) *incident.Manager {
 	mgr := incident.New(rt.gh, rt.engine, incident.Options{
-		MaintainerLogin: cfg.MaintainerLogin,
+		MaintainerLogin:   cfg.MaintainerLogin,
+		OrphanIssueRepo:   cfg.OrphanIssueRepo,
+		MaxLLMPerIncident: cfg.LLM.MaxCallsPerIncident,
+		MaxLLMPerDay:      cfg.LLM.MaxCallsPerDay,
 		IssueRepoOf: func(repo string) string {
 			for _, r := range cfg.Repos {
 				if r.Repo == repo {
@@ -449,8 +453,9 @@ func cmdDaemon(configPath, token string, dryRun bool) error {
 		return err
 	}
 	b := &budget.Budget{MaxMachines: cfg.Global.MaxMachines, DailyBudgetUSD: cfg.Global.DailyBudgetUSD}
-	rt.engine.Gate = budget.NewGate(b, rt.providers, rt.poolCaps, rt.hints) // 全局+池容量+预算互斥闸门
+	rt.engine.SetGate(budget.NewGate(b, rt.providers, rt.poolCaps, rt.hints)) // 全局+池容量+预算互斥闸门
 	d := daemon.New(cfg, rt.engine, b, log.Default())
+	d.LowQuota = rt.gh.LowQuota
 	d.Usage = rt.gh.SwapUsage  // 每小时用量日志：requests/304/Remaining 首尾（V3 推法）
 	d.Incidents = rt.incidents // 每轮喂时间线 + Tick（诊断轮/安静恢复）
 	// HTTP 面（§3.11）：webhook secret 文件配置了才起；dry-run 下同样
@@ -462,6 +467,9 @@ func cmdDaemon(configPath, token string, dryRun bool) error {
 		}
 		whitelist := map[string]bool{}
 		issueWatch := map[string]bool{}
+		if cfg.OrphanIssueRepo != "" {
+			issueWatch[cfg.OrphanIssueRepo] = true
+		}
 		for _, r := range cfg.Repos {
 			whitelist[r.Repo] = true
 			issueWatch[r.Repo] = true
@@ -494,11 +502,10 @@ func cmdDaemon(configPath, token string, dryRun bool) error {
 			OnIssueClosed: func(repo string, number int) {
 				rt.incidents.HumanResolved(repo, int64(number))
 			},
-			LastOK:      d.LastOKTime,
-			PollIdle:    d.PollIdle,
-			StatusToken: statusToken,
-			StatusBody:  d.StatusSnapshot,
-			Log:         log.Default(),
+			HealthDeadline: d.HealthDeadline,
+			StatusToken:    statusToken,
+			StatusBody:     d.StatusSnapshot,
+			Log:            log.Default(),
 		})
 		d.ListenAddr = cfg.Listen
 	}

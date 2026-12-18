@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"os"
@@ -291,4 +292,187 @@ func (f *fakeIncIssues) CloseIssue(ctx context.Context, repo string, number int6
 func (f *fakeIncIssues) ReopenIssue(ctx context.Context, repo string, number int64) error {
 	f.reopened++
 	return nil
+}
+
+func TestHealthTracksLeastRecentRepo(t *testing.T) {
+	d := testDaemon(t)
+	d.DryRun = true
+	a := d.Cfg.Repos[0]
+	b := a
+	b.Repo = "demo/second"
+	d.Cfg.Repos = append(d.Cfg.Repos, b)
+	p := machinetest.NewFake("go-heavy")
+	d.Engine.PoolOf = func(config.RepoEntry, config.Profile) observe.Pool {
+		return observe.Pool{Name: "go-heavy", Provider: p}
+	}
+	now := time.Unix(1000, 0)
+	d.Now = func() time.Time { return now }
+	round := func(repo config.RepoEntry, complete bool) {
+		d.Engine.SetCollector(&fixedObs{observe.Obs{Now: now, Complete: complete}})
+		d.round(t.Context(), repo, filepath.Join(d.Cfg.StateDir, "state.json"))
+	}
+	round(a, true)
+	if !d.HealthDeadline().IsZero() {
+		t.Error("仍有仓未观察成功")
+	}
+	now = now.Add(time.Minute)
+	round(b, true)
+	lastB := now
+	now = now.Add(10 * time.Minute)
+	round(b, false)
+	round(a, true)
+	if !d.HealthDeadline().Equal(lastB.Add(3 * d.PollIdle)) {
+		t.Errorf("单仓成功不能掩盖另一仓失败: %v", d.HealthDeadline())
+	}
+}
+
+func TestDaemonOrphanLoopAndShadowIsolation(t *testing.T) {
+	d := testDaemon(t)
+	d.PollIdle = 10 * time.Millisecond
+	d.DryRun = true
+	realState := filepath.Join(d.Cfg.StateDir, "state.json")
+	if err := os.WriteFile(realState, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := machinetest.NewFake("go-heavy")
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	d.Now = func() time.Time { return now }
+	p.Seed(machine.Machine{ID: "99", Name: "unknown", Tags: []string{"ciorch"}, CreatedAt: now.Add(-2 * time.Hour), HourlyCost: 0.25})
+	d.Budget.RecordDeletion(now, 0.25, now.Add(-time.Hour))
+	d.Engine.Providers = map[string]machine.Provider{"go-heavy": p}
+	d.Engine.PoolOf = func(r config.RepoEntry, pr config.Profile) observe.Pool {
+		return observe.Pool{Name: r.Profile, Provider: p}
+	}
+	d.Engine.SetCollector(&fixedObs{observe.Obs{Now: time.Now(), Complete: true}})
+	issues := &fakeIncIssues{}
+	d.Incidents = incident.New(issues, d.Engine, incident.Options{}, d.Cfg.StateDir, d.Log)
+	d.Incidents.DryRun = true
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+	for len(d.Incidents.Snapshot()) == 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Incidents.Snapshot(); len(got) != 1 || got[0].Type != "J" || got[0].Subject != "go-heavy/99" {
+		t.Errorf("守护启动应立即识别孤儿: %+v", got)
+	}
+	if raw, err := os.ReadFile(realState); err != nil || string(raw) != "{}" {
+		t.Errorf("shadow 污染实际状态: %s %v", raw, err)
+	}
+	var cost map[string]struct{ GlobalSpentTodayUSD *float64 }
+	data, err := json.Marshal(d.StatusSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &cost); err != nil {
+		t.Fatal(err)
+	}
+	if amount := cost[d.Cfg.Repos[0].Repo].GlobalSpentTodayUSD; amount == nil || *amount != 0.75 {
+		t.Errorf("应汇总当日已删机器和孤儿费用: %s", data)
+	}
+	now = now.Add(24 * time.Hour)
+	data, err = json.Marshal(d.StatusSnapshot())
+	if err != nil || strings.Contains(string(data), "0.75") {
+		t.Error("不能沿用前一天的费用")
+	}
+	if len(p.Created)+len(p.Deleted)+issues.created+issues.comments != 0 {
+		t.Fatal("shadow 不应执行外部写入")
+	}
+}
+
+func TestActiveIncludesPendingIncident(t *testing.T) {
+	d := testDaemon(t)
+	d.Incidents = incident.New(&fakeIncIssues{}, d.Engine, incident.Options{}, "", d.Log)
+	r := d.Cfg.Repos[0]
+	if err := d.Incidents.Handle(t.Context(), r.Repo, decide.Action{IncidentType: "E"}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.active(r) {
+		t.Fatal("未结事故应保持活跃轮询")
+	}
+	d.Incidents.HumanResolved(r.Repo, 1)
+	if d.active(r) {
+		t.Fatal("仅剩已结事故应恢复空闲轮询")
+	}
+}
+
+func TestRoundErrorIsNotRecovery(t *testing.T) {
+	d := testDaemon(t) // 没有 collector，每次 Reconcile 都会提前失败
+	d.Incidents = incident.New(&fakeIncIssues{}, d.Engine, incident.Options{}, d.Cfg.StateDir, d.Log)
+	r := d.Cfg.Repos[0]
+	if err := d.Incidents.Handle(t.Context(), r.Repo, decide.Action{IncidentType: "E"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		d.round(t.Context(), r, filepath.Join(d.Cfg.StateDir, "state.json"))
+	}
+	if !d.Incidents.HasActive(r.Repo) {
+		t.Fatal("没有观察结果时不应自动关单")
+	}
+}
+
+func TestStatusSnapshotIsOperationalSummary(t *testing.T) {
+	d := testDaemon(t)
+	repo := d.Cfg.Repos[0].Repo
+	d.Now = func() time.Time { return time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC) }
+	d.lastStats[repo] = engine.RoundStats{Q: 1, N: 1, Complete: true}
+	d.Engine.States[repo] = decide.RepoState{
+		Machines:             map[string]decide.MachineState{"n1": {Remedy: "restarting"}},
+		PendingCreate:        machine.PendingCreate{Name: "pending", Pool: "pool", Key: "attempt"},
+		RecentProviderErrors: []decide.ProviderError{{Err: "RAW_PROVIDER_DETAIL"}},
+	}
+	d.Incidents = incident.New(&fakeIncIssues{}, d.Engine, incident.Options{}, d.Cfg.StateDir, d.Log)
+	d.Incidents.Restore([]incident.Incident{
+		{Repo: repo, Type: "B", State: incident.StateWaitingHuman, IssueNumber: 7},
+		{Repo: repo, Type: "C", State: incident.StateResolved, IssueNumber: 8},
+		{Repo: "o/other", Type: "A", State: incident.StateWaitingHuman},
+	})
+	data, err := json.Marshal(d.StatusSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "RAW_PROVIDER_DETAIL") {
+		t.Fatal("状态接口不能带诊断原文")
+	}
+	var got map[string]struct {
+		PendingCreate       machine.PendingCreate
+		Machines, Q         int
+		MachineStates       map[string]struct{ Remedy string }
+		OpenIncidents       []struct{ IssueNumber int64 }
+		GlobalSpentTodayUSD *float64
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	v := got[repo]
+	if v.PendingCreate.Name != "pending" || v.PendingCreate.Pool != "pool" || v.Machines != 1 || v.Q != 1 || v.MachineStates["n1"].Remedy != "restarting" || len(v.OpenIncidents) != 1 || v.OpenIncidents[0].IssueNumber != 7 || v.GlobalSpentTodayUSD != nil {
+		t.Fatalf("缺少摘要或把未知花费报为零: %s", data)
+	}
+}
+
+func TestLowQuotaExtendsPollingAndHealthWindow(t *testing.T) {
+	d := testDaemon(t)
+	d.DryRun = true
+	r := d.Cfg.Repos[0]
+	p := machinetest.NewFake(r.Profile)
+	d.Engine.PoolOf = func(config.RepoEntry, config.Profile) observe.Pool { return observe.Pool{Name: r.Profile, Provider: p} }
+	now := time.Unix(1000, 0)
+	d.Now = func() time.Time { return now }
+	d.LowQuota = func(repo string, at time.Time) bool { return repo == r.Repo && at.Equal(now) }
+	d.Engine.SetCollector(&fixedObs{observe.Obs{Now: now, Complete: true}})
+	if delay := d.round(t.Context(), r, filepath.Join(d.Cfg.StateDir, "state.json")); delay != 4*d.PollIdle {
+		t.Errorf("低余量空闲轮询间隔 %v", delay)
+	}
+	if !d.HealthDeadline().Equal(now.Add(12 * d.PollIdle)) {
+		t.Error("低余量期间健康窗口短于预期")
+	}
+	d.lastStats[r.Repo] = engine.RoundStats{Q: 1}
+	if d.nextInterval(r, now) != 4*d.PollActive || d.nextInterval(r, now.Add(time.Hour)) != d.PollActive {
+		t.Error("低余量活跃档或恢复时间错误")
+	}
 }

@@ -47,7 +47,9 @@ func TestReadWebhookSecretTrimsAndValidates(t *testing.T) {
 	// 空白/过短拒绝
 	for _, bad := range []string{"\n", "short\n", "   \n"} {
 		bp := filepath.Join(dir, "bad.secret")
-		os.WriteFile(bp, []byte(bad), 0o600)
+		if err := os.WriteFile(bp, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := readWebhookSecret(bp); err == nil {
 			t.Fatalf("%q 应拒绝（<16 字节 = 任何人可伪造）", bad)
 		}
@@ -95,9 +97,9 @@ func TestWebhookIssuesClosedClearsBreakerEndToEnd(t *testing.T) {
 		Repos:         map[string]bool{"o/runner": true},
 		OnIssueClosed: func(repo string, number int) { mgr.HumanResolved(repo, int64(number)) },
 	})
-	body := []byte(fmt.Sprintf(`{"action":"closed","repository":{"full_name":"o/runner"},
+	body := []byte(`{"action":"closed","repository":{"full_name":"o/runner"},
 		"issue":{"number":1,"labels":[{"name":"ciorch"}]},
-		"sender":{"login":"maintainer","type":"User"}}`))
+		"sender":{"login":"maintainer","type":"User"}}`)
 	mac := hmac.New(sha256.New, []byte(secret)) // 签名用不带换行的 secret
 	mac.Write(body)
 	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
@@ -143,6 +145,7 @@ func (f *e2eFakeIssues) ReopenIssue(ctx context.Context, repo string, number int
 func TestWiringReadOnlyMarksIncidentsDryRun(t *testing.T) {
 	cfg := &config.Config{
 		StateDir: t.TempDir(),
+		LLM:      config.LLMCfg{MaxCallsPerIncident: 1, MaxCallsPerDay: 4},
 		Pools: map[string]config.PoolCfg{"p": {Provider: "vpsctl", MaxMachines: 1,
 			Raw: []byte(`{"bin":"/bin/true","account":"a","region":"sgp1","size":"s","image":"i","hourly_cost_hint":0.1}`)}},
 		Global:   config.GlobalCfg{MaxMachines: 1, DailyBudgetUSD: 1},
@@ -153,6 +156,9 @@ func TestWiringReadOnlyMarksIncidentsDryRun(t *testing.T) {
 		rt, err := wiring(cfg, "TESTTOKEN123456", readOnly)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if rt.incidents.Opt.MaxLLMPerIncident != 1 || rt.incidents.Opt.MaxLLMPerDay != 4 {
+			t.Fatal("事故模块未使用配置的调用上限")
 		}
 		if rt.incidents.DryRun != readOnly {
 			t.Fatalf("readOnly=%v：incidents.DryRun 应为 %v", readOnly, readOnly)
@@ -201,5 +207,33 @@ func TestGHClientPrefersAppWithoutGH(t *testing.T) {
 	}
 	if _, err := ghClient(&config.Config{}, ""); err == nil {
 		t.Fatal("未配 App、无 token、无 gh 时应报错")
+	}
+}
+
+type missingLogs struct{ reads []int64 }
+
+func (*missingLogs) ListRuns(context.Context, string, time.Time) ([]githubapp.Run, error) {
+	var runs []githubapp.Run
+	for i := range 8 {
+		runs = append(runs, githubapp.Run{ID: int64(i + 1), Status: "completed"})
+	}
+	return runs, nil
+}
+
+func (*missingLogs) ListJobs(_ context.Context, _ string, id int64) ([]githubapp.Job, error) {
+	return []githubapp.Job{{ID: id * 10, Conclusion: "failure"}, {ID: id*10 + 1, Conclusion: "failure"}}, nil
+}
+
+func (f *missingLogs) GetJobLog(_ context.Context, _ string, id int64) ([]byte, error) {
+	f.reads = append(f.reads, id)
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestRerunLogLimitCountsFailedReads(t *testing.T) {
+	gh := &missingLogs{}
+	ev := incidentEvidence{gh: gh}
+	got := ev.RerunnableRuns(t.Context(), "o/r")
+	if len(got) != 0 || fmt.Sprint(gh.reads) != "[10 20 30 40 50]" {
+		t.Fatalf("只允许查各 run 的首个失败任务，读失败也占用额度: %v", gh.reads)
 	}
 }
