@@ -199,7 +199,7 @@ func TestLastActivityByRunIDAcrossRounds(t *testing.T) {
 		t.Fatalf("第 1 轮应 1 个活动点，got %d：%v", len(st1.LastActivity), st1.LastActivity)
 	}
 	// 第 2 轮：同 run 100，job A 仍在跑 + job B 错峰开跑（started 5m 前）
-	_, st2 := Decide(params(), cloneState(st1), mk(obs(),
+	_, st2 := Decide(params(), st1.Clone(), mk(obs(),
 		observe.Job{ID: 1, RunID: 100, Status: "in_progress",
 			CreatedAt: t0.Add(-10 * time.Minute), StartedAt: t0.Add(-10 * time.Minute)},
 		observe.Job{ID: 2, RunID: 100, Status: "in_progress",
@@ -209,7 +209,7 @@ func TestLastActivityByRunIDAcrossRounds(t *testing.T) {
 		t.Fatalf("同 run 跨轮错峰开跑只记一次，got %d：%v", len(st2.LastActivity), st2.LastActivity)
 	}
 	// 第 3 轮：不同 run 200 → 累计 2 个点
-	_, st3 := Decide(params(), cloneState(st2), mk(obs(),
+	_, st3 := Decide(params(), st2.Clone(), mk(obs(),
 		observe.Job{ID: 1, RunID: 100, Status: "in_progress",
 			CreatedAt: t0.Add(-10 * time.Minute), StartedAt: t0.Add(-10 * time.Minute)},
 		observe.Job{ID: 3, RunID: 200, Status: "in_progress",
@@ -223,7 +223,7 @@ func TestLastActivityByRunIDAcrossRounds(t *testing.T) {
 	o.Now = t0.Add(3 * time.Hour)
 	o.Jobs = []observe.Job{{ID: 4, RunID: 300, Status: "in_progress",
 		CreatedAt: t0.Add(3 * time.Hour), StartedAt: t0.Add(3 * time.Hour)}}
-	_, st4 := Decide(params(), cloneState(st3), o)
+	_, st4 := Decide(params(), st3.Clone(), o)
 	if len(st4.RecordedRuns) != 1 {
 		t.Fatalf("出窗 RunID 应淘汰，RecordedRuns=%v", st4.RecordedRuns)
 	}
@@ -305,5 +305,66 @@ func TestDrainDeregisteredNotCountedAsOffline(t *testing.T) {
 	}
 	if hasIncident(acts, "C") {
 		t.Fatal("不得开 C 事故")
+	}
+}
+
+// 离线与任务证据冲突时，冷启、掉线和前一轮失败重试都必须保留机器。
+func TestOfflineWorkProtectsMachine(t *testing.T) {
+	const name = "ci-nms-team2-ci-sgp1-01"
+	for _, phase := range []string{"cold", "offline", "retry"} {
+		for _, signal := range []string{"job", "busy"} {
+			t.Run(phase+"-"+signal, func(t *testing.T) {
+				o := obs()
+				o.Machines = []machine.Machine{droplet(name, 10*time.Minute)}
+				o.Runners = []observe.Runner{{ID: 1, Name: name, Status: "offline", Busy: signal == "busy"}}
+				if signal == "job" {
+					o.Jobs = []observe.Job{{ID: 1, Status: "in_progress", RunnerName: name, StartedAt: t0.Add(-time.Minute)}}
+				}
+				ms := MachineState{FirstOnlineAt: t0.Add(-9 * time.Minute), OfflineSamples: 1}
+				if phase == "cold" {
+					ms = MachineState{}
+				}
+				if phase == "retry" {
+					ms.Bad = true
+					ms.Remedy = "replacing"
+				}
+				a, st := Decide(params(), RepoState{Machines: map[string]MachineState{name: ms}}, o)
+				if len(a) != 0 || st.Machines[name].Bad || st.Breaker.Fails > 0 || st.Machines[name].OfflineSamples != 0 {
+					t.Fatalf("任务未结束，不得判死、重试删除或累计离线轮数: %+v %+v", a, st.Machines[name])
+				}
+			})
+		}
+	}
+}
+
+func TestStuckJobRequiresEveryBusySlotToBeStuck(t *testing.T) {
+	const name = "ci-nms-team2-ci-sgp1-01"
+	p := params()
+	p.RunnersPerDroplet = 2
+	for _, mode := range []string{"fresh", "missing-job", "missing-runner", "duplicate-runner", "unknown-time", "stuck"} {
+		t.Run(mode, func(t *testing.T) {
+			o := obs()
+			o.Machines = []machine.Machine{droplet(name, 2*time.Hour)}
+			o.Runners = []observe.Runner{onlineRunner(name+"-a", true), onlineRunner(name+"-b", true)}
+			o.Runners[1].ID++
+			o.Jobs = []observe.Job{{ID: 1, Status: "in_progress", RunnerName: name + "-a", StartedAt: t0.Add(-91 * time.Minute)}, {ID: 2, Status: "in_progress", RunnerName: name + "-b", StartedAt: t0.Add(-time.Minute)}}
+			switch mode {
+			case "missing-job":
+				o.Jobs = o.Jobs[:1]
+			case "missing-runner":
+				o.Runners = o.Runners[:1]
+			case "duplicate-runner":
+				o.Runners[1].Name = o.Runners[0].Name
+			case "unknown-time":
+				o.Jobs[1].StartedAt = time.Time{}
+			case "stuck":
+				o.Jobs[1].StartedAt = t0.Add(-95 * time.Minute)
+			}
+			acts, st := Decide(p, stateWithOnline(name), o)
+			kill := mode == "stuck"
+			if !hasIncident(acts, "D") || hasActionOn(acts, ActForceDelete, name) != kill || st.Machines[name].Bad != kill {
+				t.Fatalf("卡死仍须告警，所有在跑任务均确认超时才可强删: %+v", acts)
+			}
+		})
 	}
 }

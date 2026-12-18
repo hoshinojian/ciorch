@@ -58,5 +58,6 @@ func (p *Params) ApplyTuning(m map[string]string) error {
 			return fmt.Errorf("tuning 未知键 %q（键名见 REDESIGN §3.6.6）", k)
 		}
 	}
+	p.fillDefaults() // engine 的摘要、建机结果回填与 Decide 使用同一组阈值
 	return nil
 }

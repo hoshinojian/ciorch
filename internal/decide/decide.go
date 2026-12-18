@@ -71,6 +71,8 @@ type Breaker struct {
 // RepoState 是一个仓的跨轮记忆（§3.6.1；事件史字段为 §3.6.5"何时升级为
 // 事故"判据所需：A/C 的"24h 内第 2 次"与 H 的连续失败轮数无法从单轮观察推出）。
 type RepoState struct {
+	PendingCreate        machine.PendingCreate `json:",omitzero"`
+	PausedUntil          time.Time             `json:",omitzero"` // 绝对截止时间，重启不重新计时
 	Machines             map[string]MachineState
 	Breaker              Breaker
 	CreateBackoffUntil   time.Time
@@ -211,108 +213,121 @@ func (p *Params) fillDefaults() {
 
 // machineView 是 Decide 内部的机器视图。
 type machineView struct {
-	name    string
-	mach    machine.Machine
-	runners []observe.Runner // 本命名空间内、名字对得上本机的注册
-	online  int
-	idle    int // online 且 busy=false
+	mach          *machine.Machine
+	registered    int
+	firstID       int64
+	firstOnline   *observe.Runner
+	idle          int  // online 且未忙、没有 in_progress 任务
+	working       bool // 任一实例已接活，即使 busy 或注册列表滞后
+	runningJobs   int
+	busyRunners   int
+	stuckJobs     int
+	oldestBusyJob time.Time // D 只认 online、busy 且有任务开始时间的实例
 }
 
-func (m *machineView) anyBusy() bool {
-	for _, r := range m.runners {
-		if r.Status == "online" && r.Busy {
-			return true
-		}
-	}
-	return false
-}
-
-// hasAssignedJob：jobs 接口里有分给本机 runner 的 in_progress job。runners 接口的
-// busy 可能滞后（线上实测跑 job 近 3 分钟仍读到 busy=false），判"不接活"前须以此佐证。
-func (m *machineView) hasAssignedJob(obs observe.Obs) bool {
-	for _, r := range m.runners {
-		for _, j := range obs.Jobs {
-			if j.Status == "in_progress" && j.RunnerName == r.Name {
-				return true
-			}
-		}
-	}
-	return false
+// 整机强删要求全部在跑任务和忙碌实例都能对应到已超龄的 job。
+func (m *machineView) allWorkStuck() bool {
+	return m.stuckJobs > 0 && m.stuckJobs == m.runningJobs && m.stuckJobs == m.busyRunners
 }
 
 func (m *machineView) allIdleOnline() bool {
-	return m.online > 0 && m.idle == len(m.runners)
+	return !m.working && m.registered > 0 && m.idle == m.registered
+}
+
+// RoundStats 直接返回决策使用的需求与供给（§3.9），供守护日志和状态页使用。
+type RoundStats struct {
+	Q, N     int
+	QAge     time.Duration
+	I, P     int
+	Complete bool
 }
 
 // Decide 执行一轮决策。相同 (p, st, obs) 恒定输出 (actions, newState)。
 // 纯函数不修改入参：入口深拷贝 RepoState（Machines map 与三个事件切片——
 // 浅拷贝共享底层数据，锁外写入会与并发快照遍历竞态，复审修正 7 补漏）。
 func Decide(p Params, st RepoState, obs observe.Obs) ([]Action, RepoState) {
+	actions, next, _ := DecideWithStats(p, st, obs)
+	return actions, next
+}
+
+// DecideWithStats 在同一次决策中生成摘要，避免再次遍历 runner 和任务列表。
+func DecideWithStats(p Params, st RepoState, obs observe.Obs) ([]Action, RepoState, RoundStats) {
 	p.fillDefaults()
-	st = cloneState(st)
-	if st.Machines == nil {
-		st.Machines = map[string]MachineState{}
-	}
+	st = st.Clone()
 	if st.Breaker.State == "" {
 		st.Breaker.State = "closed"
 	}
 
+	Q, QAge := demand(obs)
+	stats := RoundStats{Q: Q, QAge: QAge, Complete: obs.Complete}
+	machines, assigned := buildViews(p, obs)
 	var acts []Action
 	emit := func(a Action) { acts = append(acts, a) }
+	// 场景只提出替换需求。等整轮熔断状态确定后，和普通扩容一起核定数量。
+	var replacements []Action
+	scenario := func(a Action) {
+		if a.Kind == ActCreate {
+			replacements = append(replacements, a)
+			return
+		}
+		emit(a)
+	}
+
+	// 只有完整观察中的唯一同池同名、请求标记相符的机器才能确认回执丢失的提交。
+	if h := st.PendingCreate; h.Name != "" {
+		count, match := 0, false
+		for _, m := range obs.Machines {
+			if m.Name == h.Name {
+				count++
+				match = h.Matches(m)
+			}
+		}
+		if obs.Complete && count == 1 && match {
+			st.PendingCreate = machine.PendingCreate{}
+			st.CreateFailStreak = 0
+			st.CreateBackoffUntil = time.Time{}
+		} else {
+			emit(PendingCreateIncident(h))
+		}
+	}
 
 	// 观察不完整：整轮冻结（REDESIGN §2.2.7 修订版——原"只建不删"在 droplets
 	// 一路缺失时会超建，冻结更安全）。只累计场景 H；droplets 一路成功时仍执行
 	// 硬寿命回收（防成本泄漏）；不建、不删（硬寿命除外）、不 ssh、不推进任何
-	// 采样计数、不清理 Machines 记忆。
+	// 采样计数。只有机器清单可信时才同步 Machines。
 	if !obs.Complete {
 		scenarioH(p, &st, obs, emit)
 		if obs.MachinesOK {
-			syncMachines(&st, obs)
-			views := buildViewsFrozen(obs)
-			hardLifetime(p, &st, obs, views, emit)
+			syncMachines(&st, machines, obs.Now)
+			hardLifetime(p, &st, obs, machines, emit)
+			stats.I, stats.P, stats.N = supply(p, st, machines, obs.Now)
 		}
 		sort.SliceStable(acts, func(i, j int) bool { return actRank(acts[i]) < actRank(acts[j]) })
-		return acts, st
+		return acts, st, stats
 	}
 
-	Q, QAge := demand(obs)
 	recordActivity(&st, obs)
-	syncMachines(&st, obs)
-	machines := buildViews(p, &st, obs)
+	syncMachines(&st, machines, obs.Now)
+	updateMachines(&st, machines, obs.Now)
 
 	// 场景判定（先判定后汇总；同机一轮一个补救，优先级 C>B>A>D，§3.6.5）。
 	// 先处理已判死机器（幂等重删）与 Drain 残留（复审修正 4/6）。
 	remedied := map[string]bool{}
 	handleBadMachines(&st, obs, machines, emit, remedied)
-	scenarioC(p, &st, obs, machines, Q, emit, remedied)
-	scenarioB(p, &st, obs, machines, Q, emit, remedied)
-	scenarioA(p, &st, obs, machines, Q, QAge, emit, remedied)
+	scenarioC(p, &st, obs, machines, Q, scenario, remedied)
+	scenarioB(p, &st, obs, machines, Q, scenario, remedied)
+	scenarioA(p, &st, obs, machines, Q, QAge, scenario, remedied)
 	scenarioD(p, &st, obs, machines, emit, remedied)
-	scenarioG(p, obs, Q, QAge, emit)
+	scenarioG(p, obs, assigned, Q, QAge, emit)
 	scenarioE(p, obs, emit)
 	scenarioH(p, &st, obs, emit)
 	scenarioRemoveReg(p, obs, machines, emit)
 
-	// 扩缩容（§3.6.3；场景替换机计入在途供给，防双重建机）
-	inFlight := 0
-	for _, a := range acts {
-		if a.Kind == ActCreate {
-			inFlight++
-		}
-	}
-	scaling(p, &st, obs, machines, Q, QAge, inFlight, emit)
+	stats.I, stats.P, stats.N = supply(p, st, machines, obs.Now)
+	scaling(p, &st, obs, machines, stats, replacements, emit)
 
 	sort.SliceStable(acts, func(i, j int) bool { return actRank(acts[i]) < actRank(acts[j]) })
-	return acts, st
-}
-
-// buildViewsFrozen 组装只读视图（不更新任何机器状态——冻结轮专用）。
-func buildViewsFrozen(obs observe.Obs) map[string]*machineView {
-	views := map[string]*machineView{}
-	for _, d := range obs.Machines {
-		views[d.Name] = &machineView{name: d.Name, mach: d}
-	}
-	return views
+	return acts, st, stats
 }
 
 func actRank(a Action) int {
@@ -328,8 +343,8 @@ func actRank(a Action) int {
 	}
 }
 
-// cloneState 深拷贝（map 与切片都不共享底层）。
-func cloneState(st RepoState) RepoState {
+// Clone 深拷贝（map 与切片都不共享底层）。
+func (st RepoState) Clone() RepoState {
 	out := st
 	out.Machines = make(map[string]MachineState, len(st.Machines))
 	for k, v := range st.Machines {
@@ -346,61 +361,118 @@ func cloneState(st RepoState) RepoState {
 	return out
 }
 
-// buildViews 组装机器视图并维护 IdleSince/BusySince/OfflineSamples/FirstOnlineAt。
-func buildViews(p Params, st *RepoState, obs observe.Obs) map[string]*machineView {
-	views := map[string]*machineView{}
-	for _, d := range obs.Machines {
-		m := &machineView{name: d.Name, mach: d}
-		for _, r := range obs.Runners {
-			if p.OwnedRunnerRe != nil && !p.OwnedRunnerRe.MatchString(r.Name) {
-				continue
-			}
-			if !runnerBelongsTo(r.Name, d.Name, p.RunnersPerDroplet) {
-				continue
-			}
-			m.runners = append(m.runners, r)
+// machineViews 用连续切片保留观察顺序。按 map 遍历会使同轮多个故障的处置
+// 顺序、第二次掉线告警的主体和同时间空闲的回收目标随回放改变。
+type machineViews struct {
+	ordered []machineView
+	byName  map[string]*machineView
+}
+
+func (v machineViews) entries(yield func(string, *machineView) bool) {
+	for i := range v.ordered {
+		m := &v.ordered[i]
+		if !yield(m.mach.Name, m) {
+			return
 		}
-		views[d.Name] = m
 	}
-	for name, m := range views {
+}
+
+// buildViews 对每台机器、每个任务和注册各扫描一次。冻结轮也应使用
+// 其余观察分支仍然提供的工作证据，但不推进任何判定计数。
+func buildViews(p Params, obs observe.Obs) (machineViews, map[string]time.Time) {
+	views := machineViews{
+		ordered: make([]machineView, len(obs.Machines)),
+		byName:  make(map[string]*machineView, len(obs.Machines)),
+	}
+	for i := range obs.Machines {
+		d := &obs.Machines[i]
+		views.ordered[i].mach = d
+		views.byName[d.Name] = &views.ordered[i]
+	}
+	assigned := make(map[string]time.Time, len(obs.Runners))
+	for _, j := range obs.Jobs {
+		if j.Status != "in_progress" || j.RunnerName == "" {
+			continue
+		}
+		old := assigned[j.RunnerName]
+		if old.IsZero() || (!j.StartedAt.IsZero() && j.StartedAt.Before(old)) {
+			assigned[j.RunnerName] = j.StartedAt
+		}
+		if m := views.byName[p.machineName(j.RunnerName)]; m != nil {
+			m.working = true
+			m.runningJobs++
+		}
+	}
+	for i := range obs.Runners {
+		r := &obs.Runners[i]
+		name := p.machineName(r.Name)
+		m := views.byName[name]
+		if m == nil || (p.OwnedRunnerRe != nil && !p.OwnedRunnerRe.MatchString(name)) {
+			continue
+		}
+		if m.registered == 0 {
+			m.firstID = r.ID
+		}
+		m.registered++
+		if r.Busy {
+			m.working = true
+			m.busyRunners++
+		}
+		if r.Status != "online" {
+			continue
+		}
+		if m.firstOnline == nil {
+			m.firstOnline = r
+		}
+		start, hasJob := assigned[r.Name]
+		if !r.Busy && !hasJob {
+			m.idle++
+			continue
+		}
+		if r.Busy && !start.IsZero() {
+			if obs.Now.Sub(start) >= p.JobStuckKill {
+				m.stuckJobs++
+				// 同名重复注册不能重复确认同一个任务，保留键供场景 G 判断归属。
+				assigned[r.Name] = time.Time{}
+			}
+			if m.oldestBusyJob.IsZero() || start.Before(m.oldestBusyJob) {
+				m.oldestBusyJob = start
+			}
+		}
+	}
+	return views, assigned
+}
+
+// updateMachines 只在观察完整时维护机器状态与首次上线信号。
+func updateMachines(st *RepoState, views machineViews, now time.Time) {
+	for name, m := range views.entries {
 		ms := st.Machines[name]
-		for _, r := range m.runners {
-			if r.Status != "online" {
-				continue
-			}
-			if ms.FirstOnlineAt.IsZero() {
-				ms.FirstOnlineAt = obs.Now
-				// 首次 online：清冷启失败计数；half-open 试探成功 → closed（§3.6.5）
-				st.Breaker.Fails = 0
-				if st.Breaker.State == "half-open" {
-					st.Breaker.State = "closed"
-				}
-			}
-			m.online++
-			if !r.Busy {
-				m.idle++
+		if m.firstOnline != nil && ms.FirstOnlineAt.IsZero() {
+			ms.FirstOnlineAt = now
+			st.Breaker.Fails = 0
+			if st.Breaker.State == "half-open" {
+				st.Breaker.State = "closed"
 			}
 		}
 		switch {
-		case m.online == 0:
+		case m.firstOnline == nil && !m.working:
 			ms.OfflineSamples++
 			ms.IdleSince, ms.BusySince = time.Time{}, time.Time{}
-		case !m.anyBusy():
+		case !m.working:
 			if ms.IdleSince.IsZero() {
-				ms.IdleSince = obs.Now
+				ms.IdleSince = now
 			}
 			ms.BusySince = time.Time{}
 			ms.OfflineSamples = 0
 		default:
 			if ms.BusySince.IsZero() {
-				ms.BusySince = obs.Now
+				ms.BusySince = now
 			}
 			ms.IdleSince = time.Time{}
 			ms.OfflineSamples = 0
 		}
 		st.Machines[name] = ms
 	}
-	return views
 }
 
 // demand 返回 Q（Matchable queued job 数）与 QAge（最老者年龄）。
@@ -421,15 +493,15 @@ func demand(obs observe.Obs) (int, time.Duration) {
 // supply 计算 I（所辖 online 空闲 runner 数）、P（冷启在途机器数×rpd）、N。
 // 冷启在途 = 机器存在、runner 从未 online、未超时、未判死。
 // 机器年龄以 Machine.CreatedAt 为准（守护重启不丢，§3.6.1）。
-func supply(p Params, st RepoState, views map[string]*machineView, now time.Time) (I, P, N int) {
-	for name, m := range views {
+func supply(p Params, st RepoState, views machineViews, now time.Time) (I, P, N int) {
+	for name, m := range views.entries {
 		N++
 		ms := st.Machines[name]
 		if ms.Bad {
 			continue
 		}
 		I += m.idle
-		if ms.FirstOnlineAt.IsZero() && now.Sub(m.mach.CreatedAt) <= p.ColdStartTimeout {
+		if m.firstOnline == nil && ms.FirstOnlineAt.IsZero() && now.Sub(m.mach.CreatedAt) <= p.ColdStartTimeout {
 			P += p.RunnersPerDroplet
 		}
 	}
@@ -486,34 +558,28 @@ func recordActivity(st *RepoState, obs observe.Obs) {
 	st.LastActivity = out
 }
 
-func syncMachines(st *RepoState, obs observe.Obs) {
-	seen := map[string]bool{}
-	for _, d := range obs.Machines {
-		seen[d.Name] = true
-		if _, ok := st.Machines[d.Name]; !ok {
-			st.Machines[d.Name] = MachineState{FirstSeen: obs.Now}
+func syncMachines(st *RepoState, views machineViews, now time.Time) {
+	for name := range views.entries {
+		if _, ok := st.Machines[name]; !ok {
+			st.Machines[name] = MachineState{FirstSeen: now}
 		}
 	}
 	for name := range st.Machines {
-		if !seen[name] {
+		if views.byName[name] == nil {
 			delete(st.Machines, name)
 		}
 	}
 }
 
-// runnerBelongsTo 判定 runner 名是否属于 droplet（rpd=1 同名；rpd=2 去掉
-// -a/-b 后缀再对，§3.6.4）。
-func runnerBelongsTo(runnerName, dropletName string, rpd int) bool {
-	if runnerName == dropletName {
-		return true
+// machineName 双实例注册附加 -a/-b，其余注册使用完整名称。
+func (p Params) machineName(name string) string {
+	if p.RunnersPerDroplet != 2 {
+		return name
 	}
-	if rpd == 2 && strings.HasPrefix(runnerName, dropletName) {
-		suffix := runnerName[len(dropletName):]
-		if suffix == "-a" || suffix == "-b" {
-			return true
-		}
+	if base, ok := strings.CutSuffix(name, "-a"); ok {
+		return base
 	}
-	return false
+	return strings.TrimSuffix(name, "-b")
 }
 
 // pruneEvents 只留窗口内的事件时刻。
@@ -525,4 +591,10 @@ func pruneEvents(events []time.Time, now time.Time, window time.Duration) []time
 		}
 	}
 	return out
+}
+
+// PendingCreateIncident 以请求为键，防止旧事故的关闭回执解锁下一次同名请求。
+func PendingCreateIncident(h machine.PendingCreate) Action {
+	return Action{Kind: ActIncident, IncidentType: "I", IncidentKey: h.Key,
+		Reason: "建机回执不确定，已暂停本仓建机。请核对池 " + h.Pool + " 的机器 " + h.Name + "，确认没有待处理请求后再关闭本事故。"}
 }

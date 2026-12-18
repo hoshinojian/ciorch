@@ -1,7 +1,9 @@
 package decide
 
 import (
+	"fmt"
 	"regexp"
+	"slices"
 	"testing"
 	"time"
 
@@ -719,3 +721,88 @@ func TestRecordCreateResultBackoff(t *testing.T) {
 type errFail struct{}
 
 func (errFail) Error() string { return "boom" }
+
+func TestReplacementRespectsCreateLimits(t *testing.T) {
+	o, _ := bFixture(9 * time.Minute)
+	for _, st := range []RepoState{{Breaker: Breaker{Fails: 2}}, {CreateBackoffUntil: t0.Add(time.Minute)}, {Breaker: Breaker{State: "half-open"}}} {
+		a, _ := Decide(params(), st, o)
+		if countKind(a, ActCreate) > 0 || countKind(a, ActForceDelete) != 1 {
+			t.Errorf("熔断或退避期间只可回收: %v", a)
+		}
+	}
+	o.Machines = append(o.Machines, droplet("ci-nms-team2-ci-sgp1-02", 9*time.Minute))
+	p := params()
+	p.MaxRunners = 3
+	a, _ := Decide(p, RepoState{}, o)
+	if countKind(a, ActCreate) != 1 {
+		t.Errorf("仓内仅剩一个空位: %v", a)
+	}
+}
+
+func TestInProgressTakesCapacityBeforeBusyUpdate(t *testing.T) {
+	const name = "ci-nms-team2-ci-sgp1-01"
+	o := obs()
+	o.Machines = []machine.Machine{droplet(name, time.Hour)}
+	o.Runners = []observe.Runner{onlineRunner(name, false)}
+	o.Jobs = []observe.Job{{ID: 1, Status: "in_progress", RunnerName: name}, queuedJob(2, time.Minute)}
+	if acts, _ := Decide(params(), stateWithOnline(name), o); countKind(acts, ActCreate) != 1 {
+		t.Fatalf("已接单实例不能计为空闲: %+v", acts)
+	}
+}
+
+func TestFrozenHardLifetimeHonorsKnownWork(t *testing.T) {
+	const name = "ci-nms-team2-ci-sgp1-01"
+	for _, leg := range []string{"runners", "jobs"} {
+		o := obs()
+		o.Machines = []machine.Machine{droplet(name, 9*time.Hour)}
+		o.Complete = false
+		if leg == "runners" {
+			o.RunnersOK = false
+			o.Jobs = []observe.Job{{ID: 1, Status: "in_progress", RunnerName: name}}
+		} else {
+			o.JobsOK = false
+			o.Runners = []observe.Runner{onlineRunner(name, true)}
+		}
+		if acts, _ := Decide(params(), stateWithOnline(name), o); countKind(acts, ActDrain) != 0 {
+			t.Errorf("%s 观察失败，另一侧已确认有在跑任务: %+v", leg, acts)
+		}
+	}
+}
+
+func BenchmarkDecideFleet(b *testing.B) {
+	for _, size := range []int{3, 64, 256} {
+		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
+			o := obs()
+			p := params()
+			p.OwnedRunnerRe = regexp.MustCompile("^ci-[0-9]+$")
+			p.MaxRunners = size
+			st := RepoState{Machines: map[string]MachineState{}}
+			for i := 1; i <= size; i++ {
+				name := fmt.Sprintf("ci-%03d", i)
+				st.Machines[name] = MachineState{FirstOnlineAt: t0.Add(-time.Hour)}
+				o.Machines = append(o.Machines, droplet(name, time.Hour))
+				o.Runners = append(o.Runners, onlineRunner(name, true))
+				o.Jobs = append(o.Jobs, observe.Job{ID: int64(i), RunID: 1, RunnerName: name, Status: "in_progress", StartedAt: t0.Add(-time.Minute)})
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				Decide(p, st, o)
+			}
+		})
+	}
+}
+
+func TestDeterministicActionOrder(t *testing.T) {
+	o := obs()
+	for i := 1; i <= 6; i++ {
+		o.Machines = append(o.Machines, droplet(fmt.Sprintf("ci-nms-team2-ci-sgp1-%02d", i), time.Hour))
+		o.UnmatchedQueued = append(o.UnmatchedQueued, observe.Job{ID: int64(i), CreatedAt: t0.Add(-time.Hour), Labels: []string{fmt.Sprintf("label-%d", i)}})
+	}
+	want, _ := Decide(params(), RepoState{}, o)
+	for range 50 {
+		got, _ := Decide(params(), RepoState{}, o)
+		if !slices.Equal(got, want) {
+			t.Fatal("同一输入的机器动作或事故顺序漂移")
+		}
+	}
+}

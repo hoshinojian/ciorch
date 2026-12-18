@@ -19,7 +19,7 @@ func TestRecordProviderErrorRingAndClone(t *testing.T) {
 	if len(st.RecentProviderErrors) != providerErrorKeep {
 		t.Fatal("nil 错误不应记录")
 	}
-	c := cloneState(st)
+	c := st.Clone()
 	c.RecentProviderErrors[0].Err = "mutated"
 	if st.RecentProviderErrors[0].Err == "mutated" {
 		t.Fatal("clone 应深拷贝，不应共享底层")
