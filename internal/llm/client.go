@@ -92,8 +92,20 @@ func (c *Client) Complete(ctx context.Context, system, user string) (string, err
 			lastErr = fmt.Errorf("llm 调用: %w", err)
 			continue // 网络错误重试 1 次
 		}
-		raw, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		// 限制整个响应（含供应商元数据），截断的 JSON 即使能解析也不能作为动作依据。
+		const maxResponse = 2 << 20
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("llm 读取响应: %w", readErr)
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return "", lastErr
+			}
+			continue
+		}
+		if len(raw) > maxResponse {
+			return "", fmt.Errorf("llm 响应超过 2 MiB")
+		}
 		if resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("llm %d: %s", resp.StatusCode, truncate(raw, 200))
 			continue // 5xx 重试 1 次

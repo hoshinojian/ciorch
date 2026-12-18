@@ -21,8 +21,14 @@ func TestCompleteRequestBody(t *testing.T) {
 		if r.URL.Path != "/chat/completions" {
 			t.Errorf("路径：%s", r.URL.Path)
 		}
-		json.NewDecoder(r.Body).Decode(&gotBody)
-		w.Write([]byte(`{"choices":[{"message":{"content":"{\"action\":\"none\"}"}}]}`))
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("解析测试请求: %v", err)
+			w.WriteHeader(400)
+			return
+		}
+		if _, err := w.Write([]byte(`{"choices":[{"message":{"content":"{\"action\":\"none\"}"}}]}`)); err != nil {
+			t.Errorf("写测试响应: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -70,7 +76,7 @@ func TestCompleteRequestBody(t *testing.T) {
 func TestCompleteTimeout(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
-		w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{}`)) // 超时测试中客户端可能已主动断开
 	}))
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL, Model: "m", APIKey: "k", HTTP: &http.Client{Timeout: 50 * time.Millisecond}}
@@ -87,7 +93,9 @@ func TestCompleteRetrySemantics(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		if _, err := w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`)); err != nil {
+			t.Errorf("写测试响应: %v", err)
+		}
 	}))
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL, Model: "m", APIKey: "k"}
@@ -103,7 +111,9 @@ func TestCompleteRetrySemantics(t *testing.T) {
 	srv4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
-		w.Write([]byte(`{"error":{"message":"bad key"}}`))
+		if _, err := w.Write([]byte(`{"error":{"message":"bad key"}}`)); err != nil {
+			t.Errorf("写测试响应: %v", err)
+		}
 	}))
 	defer srv4.Close()
 	c4 := &Client{BaseURL: srv4.URL, Model: "m", APIKey: "k"}
@@ -126,7 +136,9 @@ func TestCompleteBadResponses(t *testing.T) {
 	}
 	for _, c := range cases {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Write([]byte(c.body))
+			if _, err := w.Write([]byte(c.body)); err != nil {
+				t.Errorf("写测试响应: %v", err)
+			}
 		}))
 		cl := &Client{BaseURL: srv.URL, Model: "m", APIKey: "k"}
 		if _, err := cl.Complete(context.Background(), "s json", "u"); err == nil {
@@ -147,5 +159,23 @@ func TestSystemPrompt(t *testing.T) {
 	// 不在白名单的动作不应出现（防止提示词给模型越权暗示）
 	if strings.Contains(p, "switch_pool") {
 		t.Error("A 类事故提示词不应出现 switch_pool")
+	}
+}
+
+func TestCompleteRejectsPartialResponse(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Content-Length", "1000")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"partial"}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"complete"}}]}`))
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	got, err := c.Complete(t.Context(), "", "")
+	if err != nil || got != "complete" || calls.Load() != 2 {
+		t.Fatalf("不应接受传输截断的诊断结果: got=%q err=%v calls=%d", got, err, calls.Load())
 	}
 }
