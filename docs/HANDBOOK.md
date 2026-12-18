@@ -202,7 +202,7 @@
 | # | 决策 | 备选（被否） | 理由 | 出处 |
 |---|---|---|---|---|
 | D14 | **固定逻辑优先；大模型只在事故里出主意，且只能选白名单动作** | 让大模型日常调度 | 日常调度 10–15 秒一判、规则简单、要能单测、判错会杀 job；大模型拿不到凭据与 shell，主要防提示词注入（job 日志是 PR 代码打印的）；非法结论一律降级 needs_human；成本硬上限由确定性代码执行 | S-a68a 16:34、16:43；REDESIGN §2.2 原则 9、10 |
-| D15 | **DeepSeek（OpenAI 兼容、JSON 模式）**；每事故最多 3 次、每天 20 次（此上限代码未接线，见 §12） | 其他模型 | 维护者指定。V4 实测 JSON 模式可用，`deepseek-chat` 现指向 `deepseek-flash` | S-a68a 16:52；REDESIGN §11 V4 |
+| D15 | **DeepSeek（OpenAI 兼容、JSON 模式）**；每事故最多 3 次、每天 20 次（默认值，配置见 §5.10） | 其他模型 | 维护者指定。V4 实测 JSON 模式可用，`deepseek-chat` 现指向 `deepseek-flash` | S-a68a 16:52；REDESIGN §11 V4 |
 | D16 | **诊断材料与 issue 不脱敏** | 脱敏后再发 | 维护者原话「我的代码没有什么脱敏的需求」；registration token 1 小时失效可接受。原计划「公开仓 issue 只写摘要」随之放弃，沙箱与 nms 均为私有仓 | S-a68a 16:52；REDESIGN §3.10.2 |
 | D17 | **机器来源经 Provider 接口，纯重构、行为零变化**；profile.pools 强制长度 1（不实现多池调度） | 直接写死 vpsctl | 维护者可能以后有自己的高性能机器（Incus/Proxmox）或「本地优先、DO 溢出」；趁建机路径还浅，成本最低。用 golden 回放证明零变化，CI 强制 import 边界 | PROVIDER-ABSTRACTION；PR #16–#23 |
 | D18 | **新开 ciorch 仓做控制面，cirunner 降为机器侧**；故障注入只用私有沙箱仓 | 在原仓重写；在 nms 上冒烟 | 原仓重写核心是对的，但控制面与机器侧职责不同；沙箱避免在 nms 上做破坏性测试，事故 issue 也不污染真实项目 | S-a68a 16:52；REDESIGN §8.2 |
@@ -347,7 +347,7 @@ cirunner 现在同时存在两部分（代码层面都还在 main 上）：
 
 ## 5. 工作原理（以代码为准）
 
-> 本节以代码为准（ciorch `main@85e3efc`，含 PR #50；cirunner `main@b0225ce` = v0.1.3）。#51–#54 在此基线之后合并，相关差异在 §12.1 标注。行号引用来自 05 素材，代码继续演进后可能漂移，以 `grep` 为准。
+> 本节最初基于 ciorch `85e3efc` 和 cirunner `v0.1.3`。2026-12-17 已按工作分支修订观察、调度、回收、事故和健康检查的说明。相关改动尚未部署，历史行号仅供定位。
 
 ### 5.1 端到端数据流
 
@@ -391,23 +391,23 @@ runner online → GitHub 直接把 job 派给它 → 跑完 → 空闲满阈值 
 
 加工规则：
 
-- **webhook 缓存合并**：`Cache.Snapshot(now, repo)` 只取**本仓**、2 小时内的条目（PR #50）；同 job id 时，缓存条目收件时刻晚于轮询 job 的 `max(started_at, created_at)` 才覆盖。
-- **状态过滤**：`queued` / `in_progress` 进入需求候选；`waiting`/`requested`/`pending` 及 in_progress run 中已 completed 的 job 只计入 `PendingJobs`。
+- **webhook 缓存合并**按仓和 job ID 隔离。每次读取清理超过 2 小时的条目。轮询已完成的 run 或 job 不会被旧排队消息恢复，运行中的 job 也不会因晚到的 queued 事件倒退。
+- **状态过滤**保留 `queued` 和 `in_progress`。已完成的 job 不再计数，`waiting`、`requested`、`pending` 等状态只计入 `PendingJobs`。
 - **label 匹配**：job labels（小写化）⊆ `{self-hosted, linux, x64} ∪ profile.labels` 时 Matchable。不可匹配的 queued job 进 `UnmatchedQueued`（场景 E），不计入 Q。
 - **任一路失败**：`Complete=false`，分路记录 `JobsOK/RunnersOK/MachinesOK`，其余路照采。
 
-**PR #50 修了什么**（2026-11-22，`d2bddd3`）：原 JobCache 全局一份、合并时不按仓过滤，nms 的 `[self-hosted,ci]` 排队 job 混入 sandbox 观察，导致 sandbox 误开 issue #8「label 不匹配：ci,self-hosted」（2 分钟后自愈关闭）；若 label 恰好相同还会被误算成本仓需求而建机。同时该 map 无锁而 webhook handler 每请求一个 goroutine 并发写，有 `fatal error: concurrent map writes` 崩进程风险。修复：`JobCacheEntry` 增加 `Repo`、`Snapshot` 按仓过滤、加 `sync.Mutex`；回归测试 `TestWebhookCacheScopedToRepo`、`TestJobCacheConcurrentAccess`（变异测试证明两条各自能抓住对应 bug）。注意：缓存条目只在读时按 2h 过滤、从不删除，map 无界增长（量级小）。
+**PR #50 修了什么**（2026-11-22，`d2bddd3`）：原 JobCache 全局一份、合并时不按仓过滤，nms 的 `[self-hosted,ci]` 排队 job 混入 sandbox 观察，导致 sandbox 误开 issue #8「label 不匹配：ci,self-hosted」（2 分钟后自愈关闭）；若 label 恰好相同还会被误算成本仓需求而建机。同时该 map 无锁而 webhook handler 每请求一个 goroutine 并发写，有 `fatal error: concurrent map writes` 崩进程风险。修复：`JobCacheEntry` 增加 `Repo`、`Snapshot` 按仓过滤、加 `sync.Mutex`；回归测试 `TestWebhookCacheScopedToRepo`、`TestJobCacheConcurrentAccess`（变异测试证明两条各自能抓住对应 bug）。
 
 ### 5.3 Decide 主流程（`internal/decide/decide.go`）
 
-- 签名 `Decide(Params, RepoState, Obs) ([]Action, RepoState)`，纯函数：不读时钟、不做 IO，**入口深拷贝入参**（PR #11；`TestDecideDoesNotMutateInput` 钉住）。
+- `Decide` 和 `DecideWithStats` 共用纯函数决策逻辑。后者同时返回本轮的 Q、QAge、I、P、N 和观察完整性，供守护日志和状态页使用。相同输入按机器清单顺序判定，场景 E 按标签组合排序。
 - **观察不完整整轮冻结**（REDESIGN §2.2 原则 7，PR #7 由「只建不删」收紧）：只累计场景 H；机器一路成功时仍做 `syncMachines` 与硬寿命回收（防成本泄漏）；不建机、不做其他删除、不 ssh、不推进任何采样计数；但 `syncMachines` 会删掉已从列表消失的机器的 MachineState（decide.go:256-257、484-488）。代价：抖动期不扩容。shadow 期间 runners 解析 bug 连续 16 轮零动作、没有误建误删，即此机制在真实故障下生效。
-- 观察完整时依次：`demand` 算 Q/QAge → `recordActivity` → `syncMachines`（机器消失即删其 MachineState）→ `buildViews`（维护 FirstOnlineAt / IdleSince / BusySince / OfflineSamples；首次 online 清 `Breaker.Fails`，half-open 转 closed）。
+- `buildViews` 按机器名关联注册，按 runner 名关联在跑任务。同仓机器名缺失或重复时，整份机器清单不可用。观察完整后，`recordActivity` 记录活跃时间，`syncMachines` 同步机器，`updateMachines` 更新在线、忙闲和掉线状态。首次上线清空 `Breaker.Fails`，并将半开切回关闭。
 - **场景判定顺序**：`handleBadMachines` → C → B → A → D → G → E → H → RemoveReg。同一台机器一轮只做一个补救，优先级 C > B > A > D。
-- 最后 `scaling`：扩缩容 + 硬寿命；本轮场景已产出的替换机计入在途供给，防重复建机。
+- 最后由 `scaling` 合并替换和扩容需求，统一检查台数、熔断和退避，再确定要创建的机器数。
 - 需求与供给：
   - Q = Matchable 且 queued 的 job 数；QAge = 其中最老一个的年龄。
-  - I = 所辖、online、空闲、非 Bad 的 runner 数。
+  - I = 所辖机器上在线、非 Bad、busy=false 且没有 in_progress 任务的 runner 数。双实例分别计数。
   - P = 冷启在途（未 online、年龄 ≤ cold_start_timeout、非 Bad）机器数 × runners_per_droplet。
   - N = 本仓机器数。
 
@@ -421,12 +421,14 @@ runner online → GitHub 直接把 job 派给它 → 跑完 → 空闲满阈值 
 | `cold_start_timeout` | 8m | `offline_samples` | 2 |
 | `job_stuck_alert` / `kill` | 60m / 90m | `idle_timeout` / `busy` | 20m / 45m |
 | `max_lifetime` | 8h | `breaker_max_fails` | 3 |
-| `breaker_cooldown` | 30m（half-open 失败翻倍，封顶 4h） | `create_backoff_max` | 15m（**tuning 不生效**，见注） |
+| `breaker_cooldown` | 30m（half-open 失败翻倍，封顶 4h） | `create_backoff_max` | 15m |
 | `observe_fail_alert` | 10 轮 | | |
 
-不可 tuning 的常量：E 宽限 5m、硬寿命超限告警 +2h、A/C 事件窗口 24h、LastActivity 窗口 2h。轮询档位：Q>0、有机器带 Remedy、有机器 BusySince 非零、有机器从未 online（冷启在途）任一成立用 `poll_active`，否则 `poll_idle`；文档里「有未结事故」这一条未实现。
+不可 tuning 的常量：E 宽限 5m、硬寿命超限告警 +2h、A/C 事件窗口 24h、LastActivity 窗口 2h。Q>0、有机器正在补救、忙碌或冷启动，或有未结事故时使用 `poll_active`，其余使用 `poll_idle`。
 
-> 注：`create_backoff_max` 虽能被 `ApplyTuning` 解析校验（tuning.go:25），但建机失败回填调用 `decide.RecordCreateResult(decide.Params{}, …)`（engine.go:277、294）传的是空参数，封顶恒为 15m——**配了也不生效**（代码问题，见 §12.1 B-20）。其余参数可正常覆盖。
+GitHub 返回有效的额度上限、剩余量和重置时间时，余量低于 10% 的仓将轮询间隔乘 4 并记录 WARN。余量恢复或重置时间到达后，下次调度恢复常规间隔。webhook 仍可提前触发。GET 的 ETag 缓存按最近使用顺序淘汰，最多保留 256 页，计入的响应内容、URL 与相关响应头合计最多 16 MiB。无本地副本时收到 304 会报错。
+
+> 普通扩容失败后，本轮停止继续建机，退避上限使用 `global.tuning.create_backoff_max`。成功后清空失败计数和退避时间。
 
 ### 5.5 场景逐条（`internal/decide/scenarios.go`）
 
@@ -435,26 +437,26 @@ runner online → GitHub 直接把 job 派给它 → 跑完 → 空闲满阈值 
 | 场景 | 判据（默认值） | 固定逻辑动作 | 何时升级为事故（开 issue） |
 |---|---|---|---|
 | **Bad 机 / Drain 残留** | 已标 Bad 的机器 | 每轮重发 ForceDelete（Remedy=draining 则重发 Drain），幂等。Remedy=draining 且注册已消失：判 Bad 并重试删机，不记为掉线（R7，PR #11） | — |
-| **C 掉线** | 曾 online，本轮无 online runner，`OfflineSamples ≥ 2` | `Q>0 且 N<max_runners` 时先 Create 替换机；标 Bad、Remedy=replacing；ForceDelete（先删机后删注册） | 同仓 24h 内第 2 次（`OfflineEvents`），key=机器名 |
+| **C 掉线** | 曾 online，本轮无 online runner，`OfflineSamples ≥ 2` | 有排队时提交替换需求，由 §5.6 统一核算；标 Bad、Remedy=replacing；ForceDelete（先删机后删注册） | 同仓 24h 内第 2 次（`OfflineEvents`），key=机器名 |
 | **B 冷启失败** | 从未 online，机器年龄 ≥ `cold_start_timeout`(8m) | 替换条件同 C；ForceDelete；`Breaker.Fails++`；`Fails ≥ 3` 或处于 half-open 时转 open | **只在转入 open 的瞬间**开一次，key=`breaker`（仓级单发，PR #48） |
-| **A 假活（P139）** | `Q>0 且 QAge ≥ 2m`，本机 online 且不忙（busy=false **且** jobs 接口无分给本机 runner 的 in_progress job），**本机持续空闲（`IdleSince`）≥ 2m**，上线 ≥60s，连续 3 轮（后两条为 PR #56 新增，见 §9.1 #28） | 替换条件同 C；对每个 online runner 发 SSHAct `restart-runner`，Remedy=restarting；`stall_restart_grace`(2m) 内转 busy 或 jobs 显示已接活则解除，仍不接活标 Bad、Drain | 同仓 24h 内第 2 次（`StallEvents`）。【代码与文档不一致】文档说「重启失败且无配额」也升级，代码在 SSHAct 失败时只记日志 |
+| **A 假活（P139）** | `Q>0 且 QAge ≥ 2m`，本机 online 且不忙（busy=false **且** jobs 接口无分给本机 runner 的 in_progress job），**本机持续空闲（`IdleSince`）≥ 2m**，上线 ≥60s，连续 3 轮（后两条为 PR #56 新增，见 §9.1 #28） | 替换条件同 C；每台机器只发一次 SSHAct `restart-runner`，覆盖全部实例，Remedy=restarting；`stall_restart_grace`(2m) 内转 busy 或 jobs 显示已接活则解除，仍不接活标 Bad、Drain | 同仓 24h 内第 2 次（`StallEvents`）。【代码与文档不一致】文档说「重启失败且无配额」也升级，代码在 SSHAct 失败时只记日志 |
 | **D job 卡死** | 按 **job 粒度**：本机 online 且 busy 的 runner 名与某 in_progress job 的 `RunnerName` 相同，取 `now-StartedAt` 最大值；找不到 job 佐证就不判（防止连续接单的机器被误杀，PR #8） | ≥90m：标 Bad、ForceDelete | ≥60m 起每轮发 incident（由 incident 模块去重） |
 | **D 变体：硬寿命超限** | 年龄 ≥ `max_lifetime+2h` 且仍忙 | 无 | 发 D 事故，key=机器名 |
-| **G 外部 runner 假活** | `Q>0 且 QAge≥2m` 时，名字不在命名空间内、online 且空闲的 runner | **不操作** | 立即，key=runner 名；开 issue；配了 LLM 时直接转 waiting-human 并 @维护者、不调 LLM；未配 LLM 时停在 diagnosing，靠安静恢复收尾（diagnose.go:53-63） |
+| **G 外部 runner 假活** | `Q>0 且 QAge≥2m` 时，名字不在命名空间内、online 且空闲的 runner | **不操作** | 立即开单，按 runner 名去重，转 waiting-human 并通知维护者。无论是否配置 LLM 都不调用模型 |
 | **E label 无人能满足** | 按 label 组合分组，最老一个 ≥5m（常量，不可 tuning） | 不建机 | 立即，每种组合一个事故 |
 | **H 观察失败** | 连续 `observe_fail_alert`(10) 轮 `Complete=false` | 整轮冻结 | 【代码与文档不一致】文档表写「连续 40 轮升级」，代码 ≥10 轮每轮都发 |
 | **RemoveReg** | 命名空间内、offline、且没有同名机器（去掉 -a/-b 后缀再比）的注册 | ActRemoveReg | — |
 | **I 建机报错** | create 返回 err（含铸 token、渲染失败） | `CreateFailStreak++`，退避 1m/2m/4m/8m/15m | streak **恰好 =3** 时发一次 |
 | **F 配额/预算** | `Gate.Reserve` 拒绝 | 跳过本次建机 | QAge ≥15m 时发。【代码与文档不一致】「腾配额」（回收其他仓空闲机）**未实现**；`budget.Allocate` 只在测试里用 |
-| **J 孤儿机器** | 带公共 tag 但无任何仓 tag | — | 【代码与文档不一致】`engine.ScanOrphans` 生产代码无调用，**未接线** |
+| **J 孤儿机器** | 有公共标签，无任何已配置仓的标签，排除 `ciorch-host` | 只告警，不操作机器 | 启动时及每个 `poll_idle` 按池盘点，按池名和实例 ID 去重。默认仅记录本地日志，配置 `orphan_issue_repo` 后向该仓开单 |
 
 ### 5.6 扩缩容（`scaling`）
 
-- **扩容**：`Q>0` 且不在 `CreateBackoffUntil` 退避期内。`want = ceil(clamp(Q-I-P, 0, (max_runners-N)*rpd) / rpd)`；half-open 时 want ≤ 1。不设「空闲 runner 先接」宽限：宁可偶尔多建一台（约 $0.14/h，空闲后回收），换速度。
+- **扩容**要求 `Q>0`、未处于退避期且熔断器允许建机。排队缺口折合 `ceil(max(Q-I-P, 0)/rpd)` 台。与场景 A/B/C 的替换需求取较大值，最多使用 `max(0, max_runners-N)` 个剩余名额。半开时仅允许一台试探，已有冷启在途时不再建。
 - **缩容（空闲回收）**：前提 `Q==0 且 Complete`；机器非 Bad、无 Remedy；所有 runner online 且空闲；`now-IdleSince ≥ 阈值`。**一轮只回收一台**（IdleSince 最早者），Remedy=draining，发 Drain。
   - **自适应阈值**：`LastActivity` 近 2h 内的点数 ≥2 用 `idle_timeout_busy`(45m)，否则 `idle_timeout`(20m)。
   - **LastActivity 口径**（PR #47）：按**不同 RunID** 各记一个点，首次可见即定，用 `RecordedRuns` 跨轮去重。此前一个 8 job 的 run 被记 8 个点，把阈值顶到 45m，是冒烟 S1 多等约 45 分钟的原因。窗口 2h，最多 20 点。
-- **硬寿命**：年龄 ≥ `max_lifetime`(8h) 且不忙 → Drain；观察不完整（只要机器一路成功）也执行。
+- **硬寿命**达到 `max_lifetime`（默认 8h）且不忙时可发起 Drain。观察不完整时，机器清单必须可信，已有注册或任务信息只要显示仍在工作就不回收。实际执行还要通过 §5.8 的注销检查。
 - `Q>0` 时绝不做空闲回收（硬寿命除外）。
 
 ### 5.7 熔断器（Breaker）
@@ -472,21 +474,21 @@ runner online → GitHub 直接把 job 派给它 → 跑完 → 空闲满阈值 
 
 ### 5.8 执行面细节（engine）
 
-- **Create**：先查 pause → `Gate.Reserve` → create → `Commit`（成功）/ `Abort`（失败）。失败时 `RecordCreateResult`，并把错误原文写入 `RecentProviderErrors`（≤10 条，供诊断材料 `recent_vpsctl_errors`；PR #48）。同一轮多个 create 取名时并入本轮已建名，防撞名（PR #43：此前两台同名，GitHub 拒绝第二台注册，成了不被管理的僵尸机继续计费）。
-- **Drain**：`RunnerID≠0` 时先 `DELETE runner`，失败则本轮放弃删机、下轮重判。**V1 已实测**：GitHub 对忙碌 runner 返回 422，对空闲返回 204，所以先注销后删机能防「读到 busy=false 与删机之间 job 刚派到」的竞态。再按名清理 `-a/-b` 实例 → 按机器 Pool 路由 `Provider.Delete` → 预算入账 → `OnRemedy`。
+- **Create** 检查暂停状态并通过 `Gate.Reserve` 预留名额。命名时合并观察快照、本轮已建名、预留时的最新清单与尚未列出的已提交机名。成功后提交预留，失败后释放，并把错误写入 `RecentProviderErrors`（最多 10 条）。
+- **Drain** 先检查观察快照中的在跑任务和忙碌状态，再取最新注册列表，核对同机所有实例（含 `-a/-b`）。任一实例忙碌、读取失败或注销失败时保留机器。全部注销成功后按池和 ID 删机，删除成功后才记账。GitHub 在注册已接活时拒绝注销，见 V1。
 - **ForceDelete**：先删机，再按 id 删注册。代码里有「id 缺失时按名」兜底（engine.go:331-335），但 decide 产出的 ForceDelete 从不填 `RunnerName`，兜底实际不会触发；id=0 时残留注册由后续轮次的 RemoveReg 清理。
-- **SSHAct**：`ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i <key> root@<Addr> /usr/local/bin/cirunner act <name> --json`，Addr 由 provider 选定、私网优先。代码里**没有 60s 超时**，只受 ctx 约束。
+- **SSHAct**：`ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i <key> root@<Addr> /usr/local/bin/cirunner act <name> --json`，Addr 由 provider 选定、私网优先。每次调用最多等待 60s，上层取消可提前结束。
 - 【代码与文档不一致】文档要求 Create/SSHAct 在 goroutine 里异步执行，实际在每仓 goroutine 内**同步**执行。各仓并行，一个仓建机最长阻塞本仓约 90s，不影响别的仓。
 - **dry-run**：`Reconcile(dryRun=true)` 只打日志。**PR #52 之前**事故模块未置 DryRun，dry-run 仍会 `fireIncident`，`ciorch plan` / `daemon -dry-run` 会真开 issue、真调 LLM、真执行 LLM 动作（`status` 只做 Collect、不走 Reconcile，不受影响）；#52 的 wiring 增加 readOnly 后已修。
 
 ### 5.9 预算与配额（`internal/budget/budget.go`）
 
-- 成本：`Machine.HourlyCost = price_monthly / 672`（DO 月封顶口径）。
+- 机器时价取 `price_monthly / 672`。提供商未返回正月价时使用池配置的 `hourly_cost_hint`。
 - **Gate.Reserve**（互斥锁内一次判三件事）：
   1. 对**所有池** `List("ciorch")` 按（池, ID）去重，加在途占坑，须 `< global.max_machines`；
   2. 目标池机器数加占坑，须 `< 池 max_machines`；
-  3. 当日花费 + 新机 1 小时投影价须 `≤ daily_budget_usd`。当日花费 = 已删机器入账 + 活机当日存活小时 × 时价；投影价取池里最近一台机器的时价，池空用 `hourly_cost_hint`，都没有就拒绝。任一池 List 失败保守拒绝。
-- 占坑：保留到机器出现在列表里，或自 **Reserve** 起 TTL 2 分钟（budget.go:260、290；Commit 只补机器名）。建机本身最长 90s，所以 Commit 后实际只剩约 30s–2 分钟。
+  3. 已删机器当日花费 + 活机当日花费 + 所有在途预留和本次申请各一小时的投影价，不得超过 `daily_budget_usd`。新机投影价取目标池最近一台机器的时价，空池使用 `hourly_cost_hint`。无估价依据或任一池查询失败时拒绝。
+- 每次预留有独立句柄，清理其他预留不会改变它。建机失败立即释放，成功后等待同池同名机器出现在清单中，自申请起最多保留 2 分钟。
 - 删机入账：`RecordDeletion`；当日花费持久化在 state.json 的 `budget.day_utc/spent_today`，跨 UTC 日清零。
 - 为何按「新机 1 小时」投影：按满 24h 投影的话，$5 日预算永远建不了 c2；真实花费由 SpentToday / RecordDeletion 兜底。
 
@@ -495,27 +497,30 @@ runner online → GitHub 直接把 job 派给它 → 跑完 → 空闲满阈值 
 **类型、键、去重**
 
 - 场景码 A–J，issue 标签 `ciorch` + `ciorch:<小写场景码>`；事故键 = (repo, Type, Subject)，Subject 取机器名 / runner 名 / label 组合 / `breaker` / 空串。
-- 同键事故仍活跃（非 resolved）→ 只更新 LastSeen 并清零 QuietRounds，不再开 issue。同键 resolved 后 24h 内复发 → reopen 原 issue 并追加评论；超过 24h 开新 issue。
-- B/C/D 的固定逻辑强删成功后经 `OnRemedy → NoteRemedy` 只写 `incidents.jsonl` 并计数（A 的 SSHAct 与其后的 Drain 不记录：engine.go:342-350，Drain 无 `Scenario` 字段），不建 Incident、不开 issue；是否开 issue 完全取决于 decide 有没有发 ActIncident（即上表「升级」列）。
+- 同键活跃事故只更新最后出现时间并清零安静计数。开单或重开失败后，持续故障可以重试。同键已解决且在 24 小时内复发时重开原 issue，超过 24 小时则开新单。
+- J 单独使用 `@orphan` 作用域，跳过 SSH、删机和模型调用。人工关闭之后须经完整盘点确认消失，再次出现才重新告警。某个池查询失败时仍可报告其他池的孤儿，缺失数据不表示已消失。关闭 J 不复位任何业务仓。
+- 场景 A 的 SSH 重启和 B/C/D 的固定强删成功时，通过 `OnRemedy → NoteRemedy` 写入 `incidents.jsonl` 并计数。仓内事件通过 `ActIncident` 触发事故处理，J 由跨池盘点独立触发。
 
 **状态机（代码实际）**
 
 ```
 Handle：(none/resolved) ──► detected ──开/复用 issue──► diagnosing
 Tick（daemon 每轮、每仓）：
-  diagnosing + G ───────────────────────────► waiting-human（不调 LLM；仅当配置了 LLM）
-  diagnosing + 限额已满（每事故 3 / 每日 20）──► waiting-human（评论注明上限）
-  diagnosing ──LLM──┬ 调用失败 ─► 留在 diagnosing（轮次已计，下轮重试）
+  diagnosing + G ───────────────────────────► waiting-human（不调 LLM）
+  diagnosing + 限额已满（默认每事故 3 / 每日 20）──► waiting-human（评论注明上限）
+  diagnosing ──LLM──┬ 调用失败 ─► 留在 diagnosing（轮次已计，故障持续时再试）
                     ├ 非法 JSON / 校验降级 ─► waiting-human（附原文）
                     ├ needs_human ─► waiting-human（needs-human 标签 + @维护者 + human_steps）
-                    └ 合法动作 ─► 执行 ─► verifying（评论「已执行动作」）
-  安静恢复：凡非 resolved、非 waiting-human 的事故 QuietRounds++；≥2 → resolved，评论「已恢复」并关 issue
+                    └ 合法动作 ─► acting ─► verifying（评论「已执行动作」）
+  verifying + 再次确认故障 ─► diagnosing（带上前轮结果）
+  acting + 进程重启 ─────────► waiting-human（人工确认执行结果）
+  连续两轮未出现故障且满足恢复条件 → 关单成功后标为 resolved。
 issues.closed（人工，非本 App bot）─► resolved + HumanCleared
 ```
 
-【代码与文档不一致】`StateActing` 定义了但没用；**verifying 不会回到 diagnosing**（文档说「未恢复且轮次<3 带新证据再诊断」，代码没有这条转换）。若判据每轮复发，Handle 每轮把 QuietRounds 清零，事故就停在 verifying，既不再诊断也不转人工；「每事故 3 次」实际只在 LLM 调用失败重试时才会耗尽。
+本轮收到报告时不计为安静。若仓库未完成观察，除 H 外暂停诊断并清零安静计数。编排提前失败时跳过整轮事故推进。B 熔断或半开、I 连续建机失败仍达 3 次、H 观察仍不完整时也不计为恢复。关单失败保留活动事故，下轮重新判断，成功后只发一次恢复评论。人工关闭后迟到的诊断不能重新打开事故或启动新动作。已开始的外部操作无法撤销。
 
-**issue 内容**：开在 `issue_repo`（空则本仓；nms 当前为空，即开在 nms 私有仓）。标题 `[ciorch] <场景中文名>：<主体>（<repo>）`；正文四段（发生了什么、时间线、固定逻辑处置、下一步）；每轮 LLM 结论与动作结果各追加一条评论；单条评论超 60000 字符时截断保留末尾。「下一步」固定写「正在调用大模型诊断」，即使 LLM 未配置也这么写。【代码与文档不一致】文档要求编排器自身问题（vpsctl 不可用、App 认证失败）开在 ciorch 仓，**未实现**。
+**issue 内容**：开在 `issue_repo`（空则本仓；nms 当前为空，即开在 nms 私有仓）。标题 `[ciorch] <场景中文名>：<主体>（<repo>）`；正文四段（发生了什么、时间线、固定逻辑处置、下一步）；每轮 LLM 结论与动作结果各追加一条评论；单条评论超 60000 字符时截断保留末尾。「下一步」根据场景和模型配置生成。J 使用单独的通知仓。【代码与文档不一致】文档要求编排器自身问题（vpsctl 不可用、App 认证失败）开在 ciorch 仓，**未实现**。
 
 **诊断材料**（`incident/evidence.go`，确定性采集，不脱敏）：incident 元信息、timeline、repo_state、jobs、runners、machines、`machine_diag`（主体机优先最多 3 台，经 ssh 调 `cirunner diag --json`）、`job_log_tail`（仅 D，最老 in_progress job 日志末尾 32KB）、`recent_vpsctl_errors`、`unmatched_queued`、`previous_rounds`。总量超 100KB 按 `job_log_tail` 砍半 → 非主体机 diag 移除 → 丢最老 timeline 的顺序截断。
 
@@ -529,25 +534,26 @@ issues.closed（人工，非本 App bot）─► resolved + HumanCleared
 | B | none, switch_pool, clear_breaker, pause_repo |
 | C | none, replace_droplet |
 | D | none, drain_droplet, rerun_failed_jobs |
-| E / G / J | none（G 根本不调 LLM） |
+| E / G / J | none（G、J 不调 LLM） |
 | F | none, drain_droplet |
 | H / I | none, pause_repo |
 
 任一校验不过 → 降级为 `needs_human=true, action=none`，issue 注明「大模型结论不合法」并附原文：JSON 合法、`root_cause` 非空、`confidence∈[0,1]`；action 在本场景白名单；机器类动作的 `machine` 必须是**可下手的机器**（在最新内存状态里存在、未标 Bad、Remedy 不是 replacing/draining，`actionableMachines`，PR #48 修了 S3 中 LLM 对已强删机器选 replace 仍被放行）；`switch_pool` 的池须在 profile.pools（当前长度 1，实际不可迁移）；`pause_repo` 的 `duration_min∈[10,360]`；`rerun_failed_jobs` 的 run_id 须在近 24h 已完成 run 内且失败 job 日志末尾 64KB 含 `lost communication` / `shutdown signal` / `The operation was canceled` 之一；`confidence<0.5` 且 action≠none 降级。
 
-注意 `rerun_failed_jobs` 的证据采集有上限：全仓最多检查 5 个失败 job（cmd/ciorch/main.go:205-209、221），每个 run 只看第一个失败 job（main.go:236）；超出上限的 run 即使符合特征也会被判越权而降级。
+仅在 D 场景的模型结论要求 `rerun_failed_jobs` 时查询重跑依据。近 24 小时的已完成 run 各查首个失败 job，全仓最多读取 5 份日志，读取失败也占一次。没有证据的重跑请求转人工处理。
 
-动作执行（`engine/incident_exec.go`）：restart_runner 走 ssh；drain_droplet 按名删注册后删机（**不先确认注销成功**，与固定逻辑 Drain 口径不同）；replace_droplet 先试建（过 Gate），失败则先 Drain 旧机再建；pause_repo 只拦建机；switch_pool 临时 6h；clear_breaker；rerun_failed_jobs。`pausedUntil` 与 `poolOverride` **只在内存里**，守护重启即丢。
+事故动作与固定逻辑共用 SSH 超时和注销检查。`drain_droplet`、`replace_droplet` 要求观察完整、机器身份唯一。替换前按最新清单核对池、名称和 ID，有名额时先建后回收。若旧机已接活或注销失败，保留旧机并报告未完成。只有同池台数达到上限、预算校验通过时才允许先回收再建，这条路径仍有新建失败的风险。`pause_repo` 仅暂停建机，将绝对截止时间写入决策状态。当前单池配置不支持跨池迁移。
 
-**人工关 issue 的语义**：webhook `issues.closed`、issue 带 `ciorch` 标签、sender 不是本 App bot（`<app_slug>[bot]`）→ `HumanResolved(issue仓, number)`：按 (IssueRepo, number) 找事故；已是 resolved（编排器自己关 issue 的回声）则忽略；否则标 resolved，并对**托管仓**调用 `HumanCleared`。端到端测试 `cmd/ciorch/wiring_test.go`。
+**人工关 issue 的语义**：webhook `issues.closed`、issue 带 `ciorch` 标签、sender 不是本 App bot（`<app_slug>[bot]`）→ `HumanResolved(issue仓, number)`：按 (IssueRepo, number) 找事故；已是 resolved（编排器自己关 issue 的回声）则忽略；否则标 resolved，并对**托管仓**调用 `HumanCleared`。端到端测试 `cmd/ciorch/wiring_test.go`。 J 只更新孤儿告警，不调用 `HumanCleared`。
 
-**调用上限**：每事故 `LLMRounds ≥ 3` 或当日 `llmDayCount ≥ 20` 转 waiting-human；日计数持久化在 state.json 的 `llm_day`。【代码与文档不一致】配置项 `llm.max_calls_per_incident / max_calls_per_day` **未接线**，永远用默认 3/20。
+**调用上限**由 `llm.max_calls_per_incident` 和 `llm.max_calls_per_day` 控制，默认每事故 3 次、每日 20 次。达到任一上限转 `waiting-human`。每日计数保存在 state.json 的 `llm_day`。
 
 ### 5.11 持久化与守护
 
-- `state_dir/ciorch.lock`：flock，拿不到就退出防双开（注意 HTTP 监听在取锁**之前**就启动）。
-- `state_dir/state.json`：每仓每轮原子写（tmp+rename，0600），内容 `{repos, budget, incidents, llm_day}`，不含 webhook 缓存；恢复失败按全新启动。
+- 守护进程先取得 `state_dir/ciorch.lock` 文件锁并恢复状态，再启动 HTTP 监听。取锁失败即退出。
+- `state_dir/state.json`：串行取快照并原子写入（独立临时文件 + rename，0600），内容 `{repos, budget, incidents, llm_day}`，不含 webhook 缓存；恢复失败按全新启动。
 - `state_dir/incidents.jsonl`：追加写。
+- `daemon -dry-run` 的状态和事故日志分别写到 `state_dir/shadow/state.json` 与 `state_dir/shadow/incidents.jsonl`，与正式运行共用守护锁。`plan` 和 `status` 也将模拟事故写在 shadow 目录。
 - `state_dir/cloudinit/`：建机失败遗留的 user-data（含 1h token）。【代码与文档不一致】文档写「保留 7 天自动清」，**未实现**清理。
 - 恢复语义：冷启与寿命以 DO 的 `CreatedAt` 为准，重启后不误判（冒烟 S7 实测，6 次以上换二进制均无损）。
 
@@ -565,10 +571,11 @@ issues.closed（人工，非本 App bot）─► resolved + HumanCleared
 8. 渲染前校验：公钥无引号/换行；各字段正则；labels 非空；版本 `vX.Y.Z`；sha256 64 位小写 hex；产物纯 ASCII（P75）且 ≤64KB；有 golden 文件。
 
 **机器上的 CLI**（`cmd/cirunner/machine.go`，需 root；退出码 0 成功 / 1 检查不过或动作失败 / 2 用法错误）：
+以下为当前源码行为。已部署机器仍以配置中固定的 agent 版本为准。
 
-- `health [--json]`：cloud-init status 与 stage、各 `actions.runner.*` unit、Listener / Worker 进程、docker、根分区可用率、可用内存、load1、runner 版本（`config.sh --version`）、uptime。`ok=false` 条件：cloud-init error、无 unit 或有 unit 非 active、Listener 不在、docker 非 active、磁盘可用 <10%。
-- `diag [--json] [--lines=200]`（必须用 `=` 形式；`--lines 200` 会因参数分离逻辑以退出码 2 失败，machine.go:31-44）：health 全量 + cloud-init-output.log、runner journal、`_diag/Runner_*.log` 与 `Worker_*.log` 各最新一个（P139 关键证据）、docker journal、`docker ps -a`、`df -h`、`free -m`、dmesg 尾部、20auto-upgrades、apt history；单段失败只在该段写 error；总输出 ≤1MB。**health 不 OK 时退出码为 1**（PR #53 之前，ciorch 的 ssh 封装遇非零退出就丢弃 stdout，最需要诊断时 `machine_diag` 只剩 `exit status 1`；#53 改为 exit 1 且输出为合法 JSON 时保留）。
-- `act <restart-runner|stop-runner|clean-work> [--json]`：restart 重启全部 runner unit 并等 30s 内 Listener 数达到 unit 数；stop 停止；clean-work 仅当 runner 服务都不 active 时才清 `/opt/actions-runner*/_work/*`；其他名字退出码 2。flag 写在位置参数后也能识别（v0.1.2，PR #5）。机器侧代码实际用 `pgrep -f`（sys.go:96-107）——由 Go 直接 exec、外面没有 shell，pgrep 会排除自身，所以不自匹配；V6 的自匹配坑只出现在经 ssh `bash -c '… $(pgrep -f Runner.Listener)'` 的人工命令里。REDESIGN §5.4（PR #26 加的注记）称机器侧用 `pgrep -x`，与代码不符。
+- `health [--json]`：cloud-init status 与 stage、各 `actions.runner.*` unit、Listener / Worker 进程、docker、根分区可用率、可用内存、load1、runner 版本（`config.sh --version`）、uptime。`ok=false` 条件：cloud-init error、无 unit 或有 unit 非 active、Listener 数少于服务数、docker 非 active、无法读取根分区容量或可用率 <10%。
+- `diag [--json] [--lines=200]`（也接受 `--lines 200`，须为正整数）：health 全量 + cloud-init-output.log、runner journal、`_diag/Runner_*.log` 与 `Worker_*.log` 各最新一个（P139 关键证据）、docker journal、`docker ps -a`、`df -h`、`free -m`、dmesg 尾部、20auto-upgrades、apt history；单段失败只在该段写 error；JSON 含缩进、转义和末尾换行 ≤1 MiB，长日志保留头尾。**health 不 OK 时退出码为 1**（PR #53 之前，ciorch 的 ssh 封装遇非零退出就丢弃 stdout，最需要诊断时 `machine_diag` 只剩 `exit status 1`；#53 改为 exit 1 且输出为合法 JSON 时保留）。
+- `act <restart-runner|stop-runner|clean-work> [--json]`：restart 重启全部 runner unit 并等 30s 内 Listener 数达到 unit 数；stop 停止；clean-work 仅当发现 runner 服务、全部为 `inactive`、且确认没有 Listener 或 Worker 进程时才清 `/opt/actions-runner*/_work/*`；其他名字退出码 2。flag 写在位置参数后也能识别（v0.1.2，PR #5）。机器侧代码实际用 `pgrep -f`（sys.go:96-107）——由 Go 直接 exec、外面没有 shell，pgrep 会排除自身，所以不自匹配；V6 的自匹配坑只出现在经 ssh `bash -c '… $(pgrep -f Runner.Listener)'` 的人工命令里。REDESIGN §5.4（PR #26 加的注记）称机器侧用 `pgrep -x`，与代码不符。
 
 **发布**：tag `v*` → `release.yml` 先跑 vet+test，再 `CGO_ENABLED=0` 静态构建 linux/amd64，上传 `cirunner-linux-amd64` 与 `.sha256`；`softprops/action-gh-release` 钉 commit SHA（它持有 `contents: write`）。
 
@@ -583,15 +590,17 @@ issues.closed（人工，非本 App bot）─► resolved + HumanCleared
 
 ### 5.13 CLI、HTTP 与可观测性
 
-**CLI**（`cmd/ciorch/main.go`）：实际只实现 `stats`、`plan`、`status`、`daemon [-dry-run]`；`-config` 可在子命令前后。【代码与文档不一致】REDESIGN §3.13 的 `up`、`down`、`reset`、`check-config`、`bake` **全部没有实现**，runbook 与 smoke.md 里引用这些命令的地方是错的（实测引用处：runbook.md:110 `check-config`、runbook.md:120 `up`/`down`、smoke.md:168 `reset`；`bake` 只出现在 REDESIGN.md:806-808、898；REDESIGN.md:439、642-646 另有 reset/check-config/up/down）。复位熔断目前只能靠：人工关 issue、LLM 的 `clear_breaker`、或停服务后手改 state.json。`ciorch stats` 在 PR #54 之前只走 `gh auth token` 兜底，编排器上直接失败；#54 抽出 ghClient，使 stats 与 daemon 一样优先 App 认证（编排器上实测正常：近 24h 3 run，冷启代理 n=5 avg 2m30s）。
+目前支持 `stats`、`plan`、`status` 和 `daemon [-dry-run]`。`-config` 可在子命令前后使用。REDESIGN §3.13 中的 `up`、`down`、`reset`、`check-config` 和 `bake` 尚未实现。
 
 **HTTP**（监听地址来自配置 `listen`，线上为 `127.0.0.1:8080`，公网经 Caddy；代码不强制回环；只有配置了 `github_app.webhook_secret_file` 才起 HTTP，否则连 /healthz 也没有）：
 
 | 端点 | 行为 |
 |---|---|
-| `GET /healthz` | 无鉴权；`lastOK` 距今 <3×`poll_idle`（180s）→ 200 `ok`，否则 503。【代码与文档不一致】`lastOK` 在**任一仓**某轮观察完整时更新，文档写「全仓」 |
-| `GET /status` | 需 `Authorization: Bearer <status token>`；token 为空一律 401；返回 `{repo: {Q,I,P,N,QAge(ns),Complete,Breaker,Machines}}`。【代码与文档不一致】文档要求的机器列表、未结事故、今日花费都没有；token 比较非常量时间（小问题） |
+| `GET /healthz` | 无鉴权。每个仓都须有完整观察，且均在有效期内。窗口取 `poll_idle` 与该仓实际轮询间隔的较大值乘 3。默认 180 秒，低余量空闲档 720 秒。否则返回 503 |
+| `GET /status` | 需要 Bearer token，空值一律 401。保留按仓索引和原字段，包括数值型 `Machines`。新增按名称索引的 `MachineStates`、本仓 `OpenIncidents`、暂停期间的 `PausedUntil`、全局估算 `GlobalSpentTodayUSD` 和采样时间 `BudgetAsOf`。不返回原始诊断内容 |
 | `POST /webhook` | 见 §5.1 |
+
+费用按 UTC 自然日汇总当日已删机器和带公共标签的在用机器，包含孤儿。跨池盘点全部成功才更新，缺少当天样本时返回 `null`。每仓展示同一份全局值，请勿累加。查询状态不会发起云端请求。
 
 **日志**：标准库 `log`（不是 slog），journal 收集：`journalctl -u ciorch -f`。每轮一行摘要 `[owner/name] Q=.. QAge=.. I=.. P=.. N=.. actions=[...|无] complete=true`；动作日志 `已建机 <name>`、`已回收`、`已强删`、`Drain 注销失败，保留机器下轮重判`、`跳过建机（场景 F）`、`事故 X/subject: reason`；每小时一行 `api-usage 1h: requests= 304= remaining a→b`。
 
@@ -623,13 +632,14 @@ issues.closed（人工，非本 App bot）─► resolved + HumanCleared
 | `ssh_public_key_files` | []string | 写入 runner root `authorized_keys` 的公钥文件（编排器 + 维护者） | 逐行 trim、空行跳过（PR #42）；全部读失败则 Render 报「PublicKeys 不能为空」 |
 | `machine_agent.version` / `.sha256` | string | cloud-init 要下载的 cirunner 机器侧版本与校验和 | config 层不校验；建机时由 cirunner Render 校验（`vX.Y.Z`、64 位小写 hex） |
 | `listen` | string | HTTP 监听地址 | 应为 `127.0.0.1:8080` |
-| `status_token_file` | string | `/status` 的 Bearer token 文件 | 为空时 `/status` 永远 401；示例配置与 runbook 都没列这个字段（R8，§12.1） |
+| `status_token_file` | string | `/status` 的 Bearer token 文件 | 为空时始终返回 401，指定路径必须可读 |
+| `orphan_issue_repo` | string | 场景 J 的通知仓 `owner/repo` | 默认空，仅记录本地日志。启用后须给 App 配置该仓的 issue 写权限 |
 | `state_dir` | string | 状态根目录 | 必填 |
 | `global.max_machines` | int | 全局并发机器上限 | ≥ 任一仓 `max_runners` |
 | `global.daily_budget_usd` | float | 每日预算（UTC 自然日） | >0 |
 | `global.tuning` | map[string]string | 决策参数覆盖（键见 §5.4） | 每轮 `decide.ApplyTuning` 严格解析，未知键或坏值使该仓 reconcile 报错（PR #44 接通） |
 | `llm.base_url` / `model` / `api_key_file` | string | 默认 `https://api.deepseek.com` / `deepseek-chat` | key 文件读失败或为空 → 诊断禁用，事故照常开 issue |
-| `llm.max_calls_per_incident` / `max_calls_per_day` | int | 文档：3 / 20 | **未接线**，代码永远用默认 3/20 |
+| `llm.max_calls_per_incident` / `max_calls_per_day` | int | 3 / 20 | 省略或填 0 使用默认值，负值拒绝加载 |
 | `maintainer_login` | string | issue 里 @ 的人 | 无校验 |
 | `profiles` | map | 见下 | 至少 1 个 |
 | `repos` | []object | 见下 | 至少 1 个 |
@@ -736,7 +746,7 @@ issues.closed（人工，非本 App bot）─► resolved + HumanCleared
 
 - `hourly_cost_hint` 0.1399 = 94/672；沙箱池 0.018 对应 `s-1vcpu-2gb` $12/月。
 - 以上结构已于 2026-11-22 由协调者在编排器上逐项核实（密钥类字段只看路径）：沙箱池 `do-sgp1` 的 `max_machines`=2，`do-sgp1-c2` 的 `max_machines`=2。
-- `status_token_file` 线上已配置（核实）；仓内示例配置遗漏它（R8）。`llm.max_calls_*` 线上写了 3/20，但代码不读这两项（§12.1 B-9）。
+- `status_token_file` 线上已配置（核实）；本地示例将此字段留空，部署时须填实际路径。`llm.max_calls_*` 线上写了 3/20，当时的代码未读取这两项（§12.1 B-9）。
 - `machine_agent.version` 写 v0.1.3 来自部署记录（04 §1.6）；示例配置里写 v0.1.0。线上是否在 11-22 之后变动，以文件为准。
 - 沙箱仓的 `max_runners` 为 2（04 §1.5）。
 - 切换时 `global.max_machines`=3 ≥ 任一仓 `max_runners`，满足校验；池容量之和（沙箱池 + c2 池）与全局上限的关系不强制。
@@ -1064,7 +1074,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 | 6 | healthcheck 开 issue 失败：`could not add label: 'ciorch-down' not found` | 仓里没有预建 label | HC 开 issue 前 `gh label create ... \|\| true` | ciorch #49 |
 | 7 | `systemd --user` 服务取不到 GitHub token | systemd 环境的 PATH 里没有 `gh` | 用 token 文件（0600） | shadow 启动（11-20 10:25:27） |
 | 8 | 目录权限口径不一致 | 仓内 `deploy/install.sh` 写 `install -d -m 0750 /etc/ciorch`，线上 0700（部署脚本手工建） | **未修**；直接跑 install.sh 会把目录放松到 0750（凭据文件仍 0600，不影响其检查） | §12.1 |
-| 9 | 示例配置照抄后 `/status` 永远 401 | 示例配置与 runbook 都没列 `status_token_file` | **未修**，见 §12.1 R8 | — |
+| 9 | 缺省示例下 `/status` 返回 401 | token 文件路径为空 | **本地已补配置说明**，见 §12.1 R8 | — |
 | 10 | S4 关 issue 后立即建机仍用坏 sha | 关 issue 时配置还没还原 | **先还原配置，再关 issue** | 回归 |
 | 11 | S6 取消 run 前关了 issue，被编排器重开 | job 仍在排队，同键事故 24h 内复发 | **先取消 run，再关 issue** | S6 |
 | 12 | 一次冒烟 S1/S2 各多等约 45 分钟 | LastActivity bug（#47），不是临时参数问题 | 修 #47；并非靠调阈值提速 | 04 §5 |
@@ -1116,9 +1126,9 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 
 | 检查 | 命令 | 期望 |
 |---|---|---|
-| 存活 | `curl -s localhost:8080/healthz`；外部 `curl -s https://168-144-104-79.sslip.io/healthz` | `ok`（HTTP 200）。503 表示 `lastOK` 距今超过 3×`poll_idle`（约 180s） |
+| 存活 | `curl -s localhost:8080/healthz`；外部 `curl -s https://168-144-104-79.sslip.io/healthz` | `ok`（HTTP 200）。503 表示至少一仓尚未成功观察或已超出有效期（§5.13） |
 | 服务状态 | `systemctl status ciorch` | active (running) |
-| 状态 | `curl -H "Authorization: Bearer $(cat /etc/ciorch/status.token)" localhost:8080/status` | 各仓 `Q/I/P/N/QAge/Complete/Breaker/Machines`；空闲时 `N=0`、`breaker=closed`、`Complete=true`。**不带 token 一律 401**；`/status` 没有机器列表、未结事故、今日花费 |
+| 状态 | `curl -H "Authorization: Bearer $(cat /etc/ciorch/status.token)" localhost:8080/status` | 各仓 `Q/I/P/N/QAge/Complete/Breaker/Machines`；空闲时 `N=0`、`breaker=closed`、`Complete=true`。**不带 token 一律 401**。另见 `MachineStates`、`OpenIncidents`、`GlobalSpentTodayUSD` 与 `BudgetAsOf` |
 | 日志 | `journalctl -u ciorch -f` | 每轮一行摘要 `[owner/name] Q=.. QAge=.. I=.. P=.. N=.. actions=[...] complete=true`；空闲约 62s 一轮，活跃约 15–20s 一轮；每小时一行 `api-usage 1h:` |
 | 干跑决策 | `ciorch -config /etc/ciorch/ciorch.json plan` | 对每个托管仓打印 `complete=true`、`Q`、动作；**不执行**（#52 之后真正只读） |
 | 实时观察 | `ciorch -config /etc/ciorch/ciorch.json status` | Q/QAge/runner/机器/unmatched/pending/pool |
@@ -1160,7 +1170,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 - **绝不**改 nms 的 `size`/`region`（`c2-4vcpu-8gb` / `sgp1`）。
 - `global.max_machines` 须 ≥ 任一仓的 `max_runners`。
 - 改 `global.tuning` 仅用于实验，测完删掉再重启，并还原配置后再关事故 issue（见 §9.2 #10）。
-- 有 `pause_repo` / `switch_pool` 内存态覆写时，重启即丢。
+- `pause_repo` 随状态快照恢复，按原截止时间失效。临时 `switch_pool` 仍为内存态，当前配置只允许单池。
 
 ### 10.4 新增托管仓
 
@@ -1185,7 +1195,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
   - E 场景（label 无人满足）要**先取消 run，再关 issue**，否则 job 仍排队，24h 内同键复发会被重开；
   - 编排器自己恢复时关 issue 不会被当作人工关闭（bot 过滤 + 状态防护）。
 - 事故不会随时间自动处理的情况：`waiting-human`（G、LLM `needs_human`、结论不合法、限额已满）不会自动关，必须人处理并关。
-- **R4 风险**：B（熔断）、I（streak=3）、F 只在转换瞬间发一次，若同一轮 Tick 未进入 waiting-human（没配 LLM key，或 LLM 给了合法动作进入 verifying），约两轮不复发就会被「安静恢复」自动关 issue，**而熔断可能仍是 open**。看到 issue 被自动关但仍不建机时，查 `/status` 的 `Breaker`。
+- 查看 `/status` 中的 `Breaker` 和 `CreateFailStreak` 判断故障是否解除。新版本会阻止 B 和 I 在故障仍持续时自动关单。场景 F 仍需单独核对当前配额。
 - 手动复位熔断：没有 `ciorch reset` 命令。可行办法：关对应 issue；或停服务后手改 `state.json` 的熔断字段再启动；LLM 的 `clear_breaker`。
 - 诊断结论仅供参考：材料缺证据时会误判（§8.6）。**先看 issue 里的 timeline 与 `machine_diag`，再看 LLM 评论**。
 
@@ -1195,7 +1205,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 - **按需**：约 $0.14/h/台；一次完整 nms run 约 $0.15。
 - **硬上限**：`global.max_machines=3`、nms `max_runners=2`、c2 池容量 2、`daily_budget_usd=8`。投影按「新机 1 小时」，真实花费以 `RecordDeletion` 入账。
 - **月成本**要等一个完整月的 DO 账单；本文数字为预估，见 §1.4。
-- DeepSeek：每事故最多 3 次、每天最多 20 次（默认值，配置项未接线）；建议在 DeepSeek 后台设月度上限。
+- DeepSeek 默认每事故最多 3 次、每天最多 20 次，可在配置中调整。建议同时在服务商后台设置月度上限。
 - 成本异常信号：`vpsctl list -tag ciorch` 在无 run 时仍有机器（空闲回收 20/45 分钟，硬寿命 8 小时）；日志里反复出现 `已建机` 但无 job 开跑；`state.json` 的 `spent_today` 接近 $8。
 
 ### 10.7 回滚到原型（完整步骤）
@@ -1336,7 +1346,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 
 ## 12. 已知问题与后续工作
 
-> 来源：05 素材 §9（代码与文档不一致清单 + 风险 R1–R11）、协调者 11-22 记录（#50–#54 已修）、各素材的「不确定点」。状态列的「已修」均有 PR 号；「未修」表示本文起草时仍在代码里。风险项 R* 大多为【推断】（读代码得出，未实测）。
+> 下表问题与影响记录 2026-11-22 的排查结果。标为「本地修复」或「部分修复」的条目已按 2026-12-17 工作分支更新，尚未发布。其余历史记录保留原核查口径。
 
 ### 12.1 已知问题汇总（含状态）
 
@@ -1345,52 +1355,52 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 | 问题 | 影响 | 状态 | 说明 |
 |---|---|---|---|
 | webhook JobCache 全局一份、不按仓过滤；且 map 无锁 | 多仓托管后他仓 job 混入观察，误开事故（sandbox#8）或误建机；并发写 map 崩进程 | **已修 PR #50**（部署 `e40767506aee`） | 变异测试证明两条回归测试各自能抓住对应 bug |
-| `githubapp.Client` ETag 缓存 map 无锁（原 R2） | 托管 ≥2 仓后可能 `concurrent map read and map write` 崩进程 | **已修 PR #51**（部署 `5761d103e977`） | 加 `etagMu`；etags map 无界增长仍在 |
+| `githubapp.Client` ETag 缓存 map 无锁（原 R2） | 托管 ≥2 仓后可能 `concurrent map read and map write` 崩进程 | **已修 PR #51**（部署 `5761d103e977`） | 加 `etagMu`；本地已限制缓存页数与体积 |
 | dry-run 不是只读：事故模块未置 DryRun（原 R1） | `ciorch plan` / `daemon -dry-run` 可能真开 issue、真调 DeepSeek、真执行 LLM 动作（`status` 不受影响） | **已修 PR #52**（部署 `d5ace1280b26`） | 历史上 shadow 期间是否因此开过 issue **未核实**【不确定】 |
 | `cirunner diag` 在机器不健康时 exit 1，ssh 封装丢弃 stdout（原 R3） | 最需要诊断的场景里 `machine_diag` 只剩 `exit status 1`；`act` 失败的 detail 同理 | **已修 PR #53**（同批部署） | exit 1 且输出为合法 JSON 时保留 |
 | `ciorch stats` 只走 `gh auth token` 兜底 | 编排器上无 gh，stats 直接失败 | **已修 PR #54**（部署 `f652ebce1b48`） | 编排器上实测通过 |
 
-#### B. 未修：代码与文档不一致
+#### B. 代码与文档差异
 
 | # | 问题 | 影响 | 状态 | 建议 |
 |---|---|---|---|---|
-| 1 | CLI 只有 `stats`/`plan`/`status`/`daemon`；`up`/`down`/`reset`/`check-config`/`bake` 不存在；仍被引用（实测引用处：runbook.md:110 `check-config`、runbook.md:120 `up`/`down`、smoke.md:168 `reset`；`bake` 只出现在 REDESIGN.md:806-808、898；REDESIGN.md:439、642-646 另有 reset/check-config/up/down） | 复位熔断只能关 issue、LLM `clear_breaker` 或手改 state.json；按文档操作会失败 | **未修** | 先把文档改对（runbook、smoke.md、REDESIGN §3.13 标注未实现），再决定是否实现 `reset`（最有价值） |
-| 2 | 场景 J（孤儿机器）未接线：`engine.ScanOrphans` 无生产调用 | 带 `ciorch` 公共标签却无仓标签的机器不会被发现、也不报警；成本泄漏盲区 | **未修** | 接入 daemon 周期调用，只告警不删 |
+| 1 | 部分规划中的 CLI 子命令尚未实现 | 按旧说明操作会失败 | **部分修复** | runbook 已更新，当前可用命令见 §5.13 |
+| 2 | 场景 J 原先未接线 | 无人处理的机器可能持续计费 | **本地修复** | 定期盘点，只告警。按需设置 `orphan_issue_repo` |
 | 3 | 场景 F「腾配额」未实现；`budget.Allocate` 只在测试里用；无「QAge≥10m 先腾」档 | 多仓争配额时不会回收别仓空闲机；只在 QAge≥15m 告警 | **未修** | 现在 nms+沙箱 配额不紧；多仓增加时再做 |
 | 4 | 场景 H：文档「连续 40 轮升级」，代码 ≥10 轮每轮都发 | 观察失败期间事故每轮重发（靠 incident 去重只开 1 个 issue） | **未修** | 统一口径（改文档或代码） |
 | 5 | A 场景「重启失败且无配额」不升级，SSHAct 失败只记日志 | 假活修不好时可能无人知晓 | **未修** | 补升级条件 |
-| 6 | Create/SSHAct 同步执行；SSHAct 无 60s 超时 | 一个仓建机最长阻塞本仓约 90s；ssh 挂住只受 ctx 约束 | **未修** | 给 SSHAct 加超时（优先级高于异步化） |
-| 7 | 限流余量 <10% 时轮询间隔 ×4 未实现（`RateRemaining()` 无调用方）；**限流降频未实现** | App 额度独立，当前稳态约 113 请求/小时，风险低；托管仓增多后需关注 | **未修** | 仓数 >5 前补上 |
-| 8 | `/status` 缺机器列表、未结事故、今日花费；token 比较非常量时间 | 排障要靠日志与 state.json | **未修** | 补字段；改 `subtle.ConstantTimeCompare` |
-| 9 | `llm.max_calls_per_incident / max_calls_per_day` 配置项**未透传**（`wireIncidents` 不传） | 改配置无效，永远 3/20 | **未修** | 接线，或删配置项避免误导 |
-| 10 | 状态机 `verifying` **不回 diagnosing**；`acting` 未用 | 判据每轮复发时事故卡在 verifying，既不再诊断也不转人工；「每事故 3 次」只在 LLM 调用失败时才耗尽 | **未修** | 补「未恢复且轮次<3 → 带新证据再诊断」转换 |
+| 6 | Create/SSHAct 同步执行；SSHAct 无 60s 超时 | 一个仓建机最长阻塞本仓约 90s；ssh 挂住只受 ctx 约束 | **部分修复** | SSHAct 已限时 60s，同仓仍同步执行 |
+| 7 | GitHub API 余量过低时仍高频轮询 | 额度消耗快 | **本地修复** | 每仓余量低于 10% 时将间隔乘 4 |
+| 8 | `/status` 状态信息不足 | 排障依赖日志 | **本地修复** | 补机器、事故和费用摘要，使用 `hmac.Equal` 比较 token |
+| 9 | `llm.max_calls_per_incident / max_calls_per_day` 配置项**未透传**（`wireIncidents` 不传） | 改配置无效，永远 3/20 | **本地修复** | 配置已接入，默认值见 §5.10 |
+| 10 | `verifying` 不推进，`acting` 未用 | 事故复发时停滞 | **本地修复** | 再次确认故障时继续诊断，执行中重启转人工确认 |
 | 11 | 编排器自身问题（vpsctl 不可用、App 认证失败）的 issue 不会开到 ciorch 仓 | 控制面自身故障只能靠 healthcheck 感知 | **未修** | 低优先级 |
 | 12 | `state_dir/cloudinit/` 遗留 user-data 不做 7 天清理 | 含 1h 失效 token，磁盘/信息残留（量小） | **未修** | 加清理 |
 | 13 | webhook 无 2s 防抖，只合并触发 | 无实际影响 | **未修**（以代码为准） | 改文档 |
-| 14 | `/healthz` 在**任一仓**观察完整时即健康，文档写「全仓」 | 某仓长期观察失败时 healthz 仍 200 | **未修** | 改为全仓或分仓报告 |
-| 15 | `ciorch/README.md:13-29` 与 `main.go` usage 停留在「阶段 2」；`cirunner/README.md` 只描述原型 | 误导新读者 | **未修**（本文与 REDESIGN/runbook 为准） | 更新 README，指向本手册 |
+| 14 | `/healthz` 在**任一仓**观察完整时即健康，文档写「全仓」 | 某仓长期观察失败时 healthz 仍 200 | **本地修复** | 所有仓均须在有效期内完成观察 |
+| 15 | `ciorch/README.md:13-29` 与 `main.go` usage 停留在「阶段 2」；`cirunner/README.md` 只描述原型 | 误导新读者 | **本地修复** | 已更新 README 与命令帮助 |
 | 16 | `deploy/install.sh` `install -d -m 0750 /etc/ciorch`，线上是 0700 | 直接跑 install.sh 会放松目录权限（凭据文件仍 0600） | **未修** | 脚本改 0700 |
-| 17 | 示例配置与 runbook 都漏了 `status_token_file`（R8） | 照抄部署则 `/status` 永远 401 | **未修** | 补字段与说明 |
+| 17 | 示例配置与 runbook 漏写 `status_token_file` | 未配置时 `/status` 返回 401 | **本地修复** | 示例默认留空，runbook 说明启用方法 |
 | 18 | healthcheck schedule 实际触发稀疏（11-21 20:26–11-22 01:07 仅见 2 次）；60 天无活动停用 | 宕机外检不是分钟级 | **未修**（平台行为） | 考虑在编排器之外再加一个独立探测，或接受 |
-| 19 | 轮询档位缺「有未结事故」一条 | 无实际影响 | **未修** | 改文档 |
-| 20 | `create_backoff_max` 的 tuning 不生效：`RecordCreateResult` 被传入空 `decide.Params{}`（engine.go:277、294） | 建机失败退避封顶恒为 15m，改配置无效 | **未修**（代码问题） | 把 engine 的实际 params 传进去，补测试 |
+| 19 | 未结事故原先不影响轮询频率 | 延迟验证 | **本地修复** | 有未结事故时使用活跃档 |
+| 20 | `create_backoff_max` 的 tuning 不生效：`RecordCreateResult` 被传入空 `decide.Params{}`（engine.go:277、294） | 建机失败退避封顶恒为 15m，改配置无效 | **本地修复** | 按实际 tuning 限制退避 |
 | 21 | REDESIGN §5.4 称机器侧用 `pgrep -x`，实际是 `pgrep -f`（无 shell 包裹，不自匹配） | 文档误导 | **未修** | 改 REDESIGN 注记 |
-| 22 | `cirunner diag --lines 200`（空格形式）退出码 2，只有 `--lines=200` 可用 | 人工排障易踩 | **未修** | 改参数分离逻辑或文档 |
+| 22 | `cirunner diag --lines 200`（空格形式）退出码 2，只有 `--lines=200` 可用 | 人工排障易踩 | **本地修复** | 两种参数形式均有测试 |
 | 23 | SSHAct 偶发 `ssh … exit status 255`（11-22 16:44 对 10.104.0.22 一次） | 当次补救未执行；16:59 同两台机器的 `restart-runner` 与事故证据 `machine_diag`（nms#633）均经 ssh 成功，属偶发连接失败 | **观察中** | 复发再查机器侧 sshd 日志（是否公网扫描占满 MaxStartups）；SSHAct 失败目前只记日志（见 #5） |
 
-#### C. 未修：风险（读代码发现，均【推断】）
+#### C. 风险与修复进度
 
 | # | 风险 | 影响 | 状态 | 建议 |
 |---|---|---|---|---|
-| R4 | **一次性事故被自动关闭**：B（熔断）、I（streak=3）、F 只在转换瞬间发一次；若同一轮未进入 waiting-human（没配 LLM key，或 LLM 给了合法动作进入 verifying），约两轮不复发就「安静恢复」关 issue，**而熔断可能仍 open** | issue 被关但仍不建机，人以为恢复了 | **未修** | 熔断 open 期间不应安静恢复；或把关闭判据绑定到真实状态（breaker closed） |
-| R5 | Gate 占坑句柄失效：`Reservation.id` 是切片下标，下一次 Reserve 的清扫压缩切片 | 多仓并发时 Commit/Abort 可能作用到别的占坑，影响限于 2 分钟 TTL 内的计数偏差 | **未修** | 改用唯一 id |
-| R6 | webhook 缓存造成幻影排队：若某 job 的 `completed` webhook 丢了，缓存里残留的 `queued` 条目最长 2h 被当作 Q>0 | 空闲回收被阻止，还可能触发场景 A 重启/回收 | **未修**（#50 只解决跨仓） | 缓存条目以轮询为准做校正，或缩短 TTL |
-| R7 | PendingJobs 统计偏大（把 in_progress run 中已 completed 的 job 也算） | 只影响 status 展示 | **未修** | 低优先级 |
+| R4 | **一次性事故被自动关闭**：B（熔断）、I（streak=3）、F 只在转换瞬间发一次；若同一轮未进入 waiting-human（没配 LLM key，或 LLM 给了合法动作进入 verifying），约两轮不复发就「安静恢复」关 issue，**而熔断可能仍 open** | issue 被关但仍不建机，人以为恢复了 | **部分修复** | 已保护 B、I 和观察失败的轮次，F 仍需核对配额 |
+| R5 | Gate 占坑句柄失效：`Reservation.id` 是切片下标，下一次 Reserve 的清扫压缩切片 | 多仓并发时 Commit/Abort 可能作用到别的占坑，影响限于 2 分钟 TTL 内的计数偏差 | **本地修复** | 句柄引用独立的预留记录 |
+| R6 | webhook 缓存造成幻影排队：若某 job 的 `completed` webhook 丢了，缓存里残留的 `queued` 条目最长 2h 被当作 Q>0 | 空闲回收被阻止，还可能触发场景 A 重启/回收 | **部分修复** | 轮询可确认完成时已阻止回退。轮询完全看不到的条目仍受 2h 缓存影响 |
+| R7 | PendingJobs 统计偏大（把 in_progress run 中已 completed 的 job 也算） | 只影响 status 展示 | **本地修复** | 已完成的 job 不计入 PendingJobs |
 | R8 | 见 B-17 | — | — | — |
 | R9 | 凭据副本在 WSL：`~/.config/ciorch/app.pem`（0600）、`shadow.token`（0600） | 维护者本机多一份私钥与 PAT | **待维护者决定** | 确认是否仍需要，不需要则删；PAT 作废 |
-| R10 | `pause_repo` / `switch_pool` 只在内存里，重启即丢 | 重启后暂停失效 | **未修** | 持久化 |
-| R11 | LLM 的 `drain_droplet` 不先确认注销成功就删机 | 与固定逻辑 Drain 口径不同；GitHub 对忙碌 runner 返回 422，注册删不掉但机器照样被删 | **未修** | 对齐固定逻辑 Drain |
-| 其他 | `JobCache`、`etags` map 无界增长 | 量级小 | **未修** | 低优先级 |
+| R10 | 运行时覆写可能在重启时丢失 | 暂停提前结束 | **部分修复** | `pause_repo` 已持久化。当前配置不支持多池，`switch_pool` 仅在内存中 |
+| R11 | LLM 的 `drain_droplet` 不先确认注销成功就删机 | 与固定逻辑 Drain 口径不同；GitHub 对忙碌 runner 返回 422，注册删不掉但机器照样被删 | **本地修复** | 两条路径共用注销检查 |
+| 其他 | JobCache 与 ETag 缓存增长 | 内存占用 | **本地修复** | JobCache 读取时清过期条目，ETag 缓存限制为 256 页及 16 MiB |
 | 其他 | 沙箱 issue、事故 issue 全部不脱敏、私有仓 | 若将来某托管仓改公开则 issue 公开 | **设计决定** | 改公开前先重评脱敏 |
 | 其他 | `runners_per_droplet=2` 代码路径写了但从未真机验证 | 默认关；打开前须在沙箱对比 ≥20 个 run | **未验证** | 维护者决定 |
 | 其他 | 多池调度未实现：`profile.pools` 强制长度 1；`switch_pool` 不可用 | 只有一个池可选 | **设计限制** | 见 §12.5 |
@@ -1418,7 +1428,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 | 7 | 现场遗留清理：`~/ciorch-s5` worktree（分支 `fix/incident-review-round1`，已合并）；cirunner 仓 `docs/` 未跟踪的旧 REDESIGN.md（915 行，以 ciorch 仓副本为准）；`ciorch-shadow.service` 单元文件；WSL 上 `shadow.token` / `app.pem` 副本（R9） | 维护者 WSL | 待维护者决定 | — |
 | 8 | REDESIGN §9 阶段 6 的收尾描述与本手册对齐；ciorch README 更新（B-15）；runbook/smoke 去掉不存在的命令引用（B-1） | ciorch | TODO | — |
 | 9 | 凭据轮换（§10.9）：DeepSeek key、webhook secret | 编排器 + GitHub App | TODO，建议尽快 | — |
-| 10 | `deploy/install.sh` 权限改 0700、示例配置补 `status_token_file`（B-16、B-17） | ciorch | TODO | — |
+| 10 | `deploy/install.sh` 权限改 0700、示例配置补 `status_token_file`（B-16、B-17） | ciorch | 已补配置项，安装目录权限待处理 | — |
 
 ### 12.4 素材冲突与不确定点清单
 
@@ -1480,7 +1490,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 | `docs/runbook.md` | 运维手册（App 创建、部署、日常、回滚） |
 | `docs/smoke.md` | 沙箱冒烟手册 S1–S8 |
 | `docs/HANDBOOK.md` | 本文 |
-| `configs/ciorch.example.json` | 示例配置（全部占位符；漏了 `status_token_file`） |
+| `configs/ciorch.example.json` | 示例配置，需替换占位符并按需填写状态 token 路径和孤儿通知仓 |
 | `deploy/{README.md,install.sh,Caddyfile,ciorch.service}` | 部署产物 |
 | `.github/workflows/{ci.yml,healthcheck.yml}` | 自身 CI（托管 runner）与外部健康检查 |
 | `cmd/ciorch/main.go` | CLI 入口与装配（blank import 注册 provider） |
@@ -1653,7 +1663,7 @@ ufw：默认拒入，只放行 22 / 80 / 443（v4+v6）。
 | 场景 G | 外部 runner 假活（只告知，不操作，不调 LLM） |
 | 场景 H | 观察失败（连续多轮 Complete=false） |
 | 场景 I | 建机报错（退避，streak=3 发事故） |
-| 场景 J | 孤儿机器（未接线） |
+| 场景 J | 孤儿机器，只告警 |
 | Drain | 先注销 runner 注册，成功后才删机（防空闲删机竞态，依赖 V1） |
 | ForceDelete | 先删机再删注册（判死的机器） |
 | Bad / Remedy | 机器已判死 / 正在进行的补救（restarting、replacing、draining） |

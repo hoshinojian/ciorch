@@ -78,6 +78,8 @@ runcmd:
    - `/etc/ciorch/webhook.secret`（可直接机器上生成：
      `openssl rand -hex 32 | tr -d '\n' > /etc/ciorch/webhook.secret`）
    - `/etc/ciorch/status.token`（`openssl rand -hex 24 | tr -d '\n'`）
+     在 `ciorch.json` 顶层设置 `"status_token_file": "/etc/ciorch/status.token"` 后启用 `/status`。留空时返回 401。
+   - 可选的 `orphan_issue_repo` 填 `owner/repo`。先确认 App 在该仓有 issue 写权限。留空只在本地记录孤儿事件。任何情况下都不会自动回收孤儿。
    - `/etc/ciorch/ssh/id_ed25519`（编排器对 runner 的 ssh 私钥，可机器上
      `ssh-keygen -t ed25519 -N '' -C ciorch-orchestrator -f …` 生成）。
      **公钥 `/etc/ciorch/ssh/id_ed25519.pub` 与 `/etc/ciorch/maintainer.pub`
@@ -107,7 +109,7 @@ runcmd:
      Run workflow）：run 应 success，且点开 "探测编排器 /healthz" 步骤日志
      确认**确实执行了 curl**（有 `ok` 响应体输出）——没有仓变量时该步骤
      会以 ::error 红叉失败，监控失效必须看得见
-   - `ciorch check-config`（如已实现子命令）或 `plan` 手动核对
+   - 用 `ciorch plan` 核对当前观察和决策，不执行计划中的动作。
 
 ## 三、日常运维
 
@@ -117,7 +119,16 @@ runcmd:
   活动 GitHub 会停用 schedule**——长期无 PR 时定期 workflow_dispatch 一次）
 - 事故处理：编排器开的 issue 带 `ciorch` 标签；处理完**关闭 issue** 即
   清熔断/解除 pause（阶段 5 语义）
-- 手动建/回收：`ciorch up <repo>` / `ciorch down <repo>`（守护运行时会拒绝）
+- 查看 `/status` 的 `MachineStates`、`OpenIncidents` 和 `PausedUntil`。各仓的 `GlobalSpentTodayUSD` 都是同一个全局估算，按 `BudgetAsOf` 核对采样时间。当天未成功盘点时为 `null`。
+- `daemon -dry-run` 用 `state_dir/shadow/` 保存状态与事故日志，仍与正式守护进程共用锁。关闭孤儿 issue 只确认对应机器的告警。
+
+### 建机结果未知与跨池核对
+
+- `/status` 中的 `PendingCreate` 表示建机回执不确定。编排器立即报告场景 I、暂停该仓扩容和替换，并在跨仓预算中继续保留名额与估价。仓状态写盘后重启仍生效。普通失败仍按原退避策略处理。
+- 按 `Pool`、`Name` 和 `Key` 核对清单。只有完整观察中唯一同池同名且带本次请求标记的机器能自动确认。云端尚未可见时不要直接重试。确认没有待处理的创建请求且已处置异常实例后，人工关闭对应的 I 事故。关闭其他事故不会解除该请求的保护。
+- 新机带 `ciorch-p-…` 池标记和 `ciorch-req-…` 请求标记。同一账号下跨池的同一实例只计一次，删除费用按当天的实例指纹去重。账号别名需要新版 vpsctl 返回 `account_alias_of`，各池应指向同一账号配置文件。旧实例缺少标记且无法由区域和规格唯一归池时，先核对云端归属。仓标签对应的机器仍留在旧池时，观察可能一直不完整。
+- 强删前再查机器和在跑任务。共享账号多池的回收还会复核全局清单。观察与云端删除之间仍有派单时间窗。统计时排除排队占位、跳过和无法确认本次尝试的样本，冷启动采用每个 runner 首个有效任务的等待时长。
+- 推荐先更新 vpsctl，再部署使用新版 cirunner 模块的 ciorch。单独更新机器上的 agent 不会替换编排器内嵌的 cloud-init 模板。
 
 ## 四、回滚步骤
 
