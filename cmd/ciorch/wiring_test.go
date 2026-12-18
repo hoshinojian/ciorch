@@ -27,6 +27,7 @@ import (
 	"github.com/hoshinojian/ciorch/internal/githubapp"
 	"github.com/hoshinojian/ciorch/internal/incident"
 	"github.com/hoshinojian/ciorch/internal/server"
+	"github.com/hoshinojian/ciorch/internal/stats"
 )
 
 // 审查修复 1：secret 文件末尾换行被去掉；过短 secret 拒绝。
@@ -236,4 +237,33 @@ func TestRerunLogLimitCountsFailedReads(t *testing.T) {
 	if len(got) != 0 || fmt.Sprint(gh.reads) != "[10 20 30 40 50]" {
 		t.Fatalf("只允许查各 run 的首个失败任务，读失败也占用额度: %v", gh.reads)
 	}
+}
+
+func TestStatsRequiresStartedJobs(t *testing.T) {
+	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	jobs := convertJobs([]githubapp.Job{
+		{Name: "queued", Status: "queued", CreatedAt: now, StartedAt: now, RunnerID: 3},
+		{Name: "skipped", Status: "completed", Conclusion: "skipped", CreatedAt: now, StartedAt: now, RunnerID: 3},
+		{Name: "cancelled", Status: "completed", Conclusion: "cancelled", CreatedAt: now, StartedAt: now},
+		{Name: "missing-origin", Status: "completed", StartedAt: now, RunnerID: 4},
+		{Name: "test", Status: "in_progress", CreatedAt: now, StartedAt: now.Add(2 * time.Minute), RunnerID: 3},
+		{Name: "lint", Status: "completed", Conclusion: "success", CreatedAt: now, StartedAt: now.Add(3 * time.Minute), RunnerID: 4},
+	})
+	rep := stats.Compute("a/b", []stats.Run{{CreatedAt: now, Jobs: jobs}})
+	if rep.JobsStarted != 2 || rep.QueueWaitP50 != 2*time.Minute || rep.QueueWaitMax != 3*time.Minute ||
+		rep.ColdStart.Samples != 2 || rep.ColdStart.Avg != 150*time.Second || len(rep.ByJob) != 2 {
+		t.Fatalf("排队占位、未执行和缺时间的 job 不得污染样本: %+v", rep)
+	}
+}
+
+func Example_printReport() {
+	printReport(stats.Report{Repo: "a/b", RerunRuns: 1, RerunExcludedJobs: 2}, 1, time.Hour)
+	// Output:
+	// == a/b（近 1h0m0s，1 个 run）==
+	// 有效开跑 job 数 0
+	// 排队等待   p50=0s       p95=0s       max=0s
+	// run 总时长 p50=0s       p95=0s       max=0s
+	// 冷启代理（窗口内各 runner 首次有效开跑的等待） n=0 avg=0s max=0s
+	// 重跑 run 1（总时长按最新 attempt 起点），因重跑排除 job 2 个（时间失真或无法确认属于最新 attempt）
+	// 按 job 名：
 }

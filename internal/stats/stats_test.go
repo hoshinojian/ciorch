@@ -10,9 +10,11 @@ var t0 = time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 func job(name string, createdOff, startedOff, completedOff time.Duration, runner string) Job {
 	j := Job{Name: name, CreatedAt: t0.Add(createdOff), RunnerName: runner}
 	if startedOff >= 0 {
+		j.Status = "in_progress"
 		j.StartedAt = t0.Add(startedOff)
 	}
 	if completedOff >= 0 {
+		j.Status = "completed"
 		j.CompletedAt = t0.Add(completedOff)
 	}
 	return j
@@ -73,7 +75,7 @@ func TestColdStartProxyFirstSeenRunner(t *testing.T) {
 		}},
 		{CreatedAt: t0.Add(time.Hour), Jobs: []Job{
 			// r1 第二个 job：排队 30s（热机）
-			job("test", 0, 30*time.Second, 12*time.Minute, "r1"),
+			job("test", time.Hour, time.Hour+30*time.Second, time.Hour+12*time.Minute, "r1"),
 			// r2 首个 job：排队 3m（含冷启）
 			job("build", 0, 3*time.Minute, 4*time.Minute, "r2"),
 		}},
@@ -98,15 +100,15 @@ func TestColdStartProxyNameReusedDifferentRunnerID(t *testing.T) {
 	runs := []Run{
 		{CreatedAt: t0, Jobs: []Job{
 			// 机器 A（id 23）首 job：排队 4m（含冷启）
-			{ID: 1, Name: "lint", CreatedAt: t0, StartedAt: t0.Add(4 * time.Minute), RunnerID: 23, RunnerName: "cirunner-team2-ci-sgp1-01"},
+			{ID: 1, Name: "lint", Status: "completed", CreatedAt: t0, StartedAt: t0.Add(4 * time.Minute), RunnerID: 23, RunnerName: "cirunner-team2-ci-sgp1-01"},
 		}},
 		{CreatedAt: t0.Add(time.Hour), Jobs: []Job{
 			// 机器 B（id 24）与 A 同名：首 job 排队 5m 也应算冷启
-			{ID: 2, Name: "lint", CreatedAt: t0.Add(time.Hour), StartedAt: t0.Add(time.Hour + 5*time.Minute), RunnerID: 24, RunnerName: "cirunner-team2-ci-sgp1-01"},
+			{ID: 2, Name: "lint", Status: "completed", CreatedAt: t0.Add(time.Hour), StartedAt: t0.Add(time.Hour + 5*time.Minute), RunnerID: 24, RunnerName: "cirunner-team2-ci-sgp1-01"},
 		}},
 		{CreatedAt: t0.Add(2 * time.Hour), Jobs: []Job{
 			// 机器 B 第二个 job：热机，不算冷启
-			{ID: 3, Name: "test", CreatedAt: t0.Add(2 * time.Hour), StartedAt: t0.Add(2*time.Hour + 30*time.Second), RunnerID: 24, RunnerName: "cirunner-team2-ci-sgp1-01"},
+			{ID: 3, Name: "test", Status: "in_progress", CreatedAt: t0.Add(2 * time.Hour), StartedAt: t0.Add(2*time.Hour + 30*time.Second), RunnerID: 24, RunnerName: "cirunner-team2-ci-sgp1-01"},
 		}},
 	}
 	rep := Compute("a/b", runs)
@@ -151,7 +153,7 @@ func TestRerunExcludesNegativeWaits(t *testing.T) {
 			// 重跑的 job：时间对齐，排队 5m，有效
 			job("test", 2*time.Hour, 2*time.Hour+5*time.Minute, 2*time.Hour+17*time.Minute, "r1"),
 			// 未重跑的 job：started 保留 attempt-1（10:43），created 刷新（12:00）→ 负值
-			{ID: 2, Name: "lint", CreatedAt: t0.Add(2 * time.Hour), StartedAt: t0.Add(time.Hour + 43*time.Minute), CompletedAt: t0.Add(time.Hour + 44*time.Minute), RunnerID: 9, RunnerName: "r1"},
+			{ID: 2, Name: "lint", Status: "completed", CreatedAt: t0.Add(2 * time.Hour), StartedAt: t0.Add(time.Hour + 43*time.Minute), CompletedAt: t0.Add(time.Hour + 44*time.Minute), RunnerID: 9, RunnerName: "r1"},
 		},
 	}}
 	rep := Compute("a/b", runs)
@@ -184,7 +186,7 @@ func TestRerunRunTotalFromRunStartedAt(t *testing.T) {
 			// 重跑的 job：attempt 2 内 12:30 开跑 13:00 完成
 			job("test", 107*time.Minute, 108*time.Minute, 138*time.Minute, "r1"),
 			// 未重跑的 job：attempt 1 遗留（11:00 完成，早于 attempt 2 起点，不影响 max）
-			{ID: 2, Name: "lint", CreatedAt: at2, StartedAt: t0.Add(43 * time.Minute), CompletedAt: t0.Add(78 * time.Minute), RunnerID: 9, RunnerName: "r1"},
+			{ID: 2, Name: "lint", Status: "completed", CreatedAt: at2, StartedAt: t0.Add(43 * time.Minute), CompletedAt: t0.Add(78 * time.Minute), RunnerID: 9, RunnerName: "r1"},
 		},
 	}}
 	rep := Compute("a/b", runs)
@@ -226,5 +228,54 @@ func TestByJobBreakdown(t *testing.T) {
 	}
 	if rep.ByJob["test"].N != 1 {
 		t.Fatalf("test 应 1 个样本，got %d", rep.ByJob["test"].N)
+	}
+}
+
+// 重跑未必产生负等待：旧 attempt 的两个时间戳也可能都保留下来。
+func TestRerunRequiresCurrentAttempt(t *testing.T) {
+	h := time.Hour
+	runs := []Run{
+		{RunAttempt: 2, CreatedAt: t0, RunStartedAt: t0.Add(h), Jobs: []Job{
+			job("old", 0, 10*time.Minute, 13*time.Minute, "r1"),
+			job("current", h, h+time.Minute, h+4*time.Minute, "r1"),
+		}},
+		{RunAttempt: 3, CreatedAt: t0, Jobs: []Job{
+			job("unknown", 2*h, 2*h+30*time.Minute, 2*h+40*time.Minute, "r2"),
+		}},
+	}
+	rep := Compute("a/b", runs)
+	if rep.RerunRuns != 2 || rep.RerunExcludedJobs != 2 || rep.JobsStarted != 1 || rep.QueueWaitMax != time.Minute ||
+		rep.RunTotalMax != 4*time.Minute || rep.ColdStart.Samples != 1 || rep.ColdStart.Avg != time.Minute || len(rep.ByJob) != 1 {
+		t.Fatalf("仅最新尝试有依据的样本可计入统计: %+v", rep)
+	}
+}
+
+// 同一 runner 可先接到后创建的 run，接口也不保证按实际启动排序。
+func TestColdStartUsesEarliestStartedJob(t *testing.T) {
+	runs := []Run{
+		{CreatedAt: t0, Jobs: []Job{
+			job("slow", 0, 8*time.Minute, 9*time.Minute, "r1"),
+			job("late", 0, 7*time.Minute, 8*time.Minute, "r2"),
+			job("early", 0, 3*time.Minute, 4*time.Minute, "r2"),
+		}},
+		{CreatedAt: t0.Add(time.Minute), Jobs: []Job{
+			job("fast", time.Minute, 2*time.Minute, 4*time.Minute, "r1"),
+		}},
+	}
+	rep := Compute("a/b", runs)
+	if rep.ColdStart.Samples != 2 || rep.ColdStart.Max != 3*time.Minute || rep.ColdStart.Avg != 2*time.Minute {
+		t.Fatalf("冷启必须按同一注册最早实际开跑取样: %+v", rep.ColdStart)
+	}
+}
+
+func TestRunTotalIndependentOfQueueSamples(t *testing.T) {
+	// 未分配 runner 而取消的最后一个 job 有真实完成时间，但没有排队样本。
+	runs := []Run{{CreatedAt: t0, Jobs: []Job{
+		job("test", 0, time.Minute, 2*time.Minute, "r1"),
+		{Name: "cancelled", Status: "completed", Conclusion: "cancelled", CreatedAt: t0, CompletedAt: t0.Add(5 * time.Minute)},
+	}}}
+	rep := Compute("a/b", runs)
+	if rep.JobsStarted != 1 || rep.RunTotalMax != 5*time.Minute {
+		t.Fatalf("总时长仍须取最后完成时间: %+v", rep)
 	}
 }

@@ -3,17 +3,15 @@
 //
 // 口径（docs/REDESIGN.md §9 阶段 1）：
 //   - 排队等待 = job started_at - created_at（仅计入已开跑且非重跑失真的 job）
-//   - 冷启代理 = 窗口内 runner 注册 id 首次出现的那个 job 的排队等待（含建机时间上界）
+//   - 冷启代理 = 窗口内每个 runner 注册 id 最早有效开跑的 job 的排队等待（含建机时间上界）
 //   - run 总时长 = max(job completed_at) - run_started_at（最新 attempt 起点；
-//     缺 run_started_at 时退回 created_at）
-//   - 重跑失真（filter=latest 的已知行为）：未被重跑的 job 保留第一次 attempt 的
-//     started_at，created_at 却刷新为新 attempt 时间 → started < created 为负，
-//     计入 RerunExcludedJobs，不进任何样本
+//     仅首次运行缺 run_started_at 时退回 created_at）
+//   - filter=latest 可能返回上次尝试的 job。重跑缺少尝试起点、开跑早于本次尝试
+//     或早于 job 创建的任务计入 RerunExcludedJobs，不进样本
 //   - 分位数 = nearest-rank（ceil(p/100·N)，确定性、无插值歧义）
 package stats
 
 import (
-	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -24,7 +22,7 @@ type Run struct {
 	ID           int64
 	RunAttempt   int // 1 = 原始；>1 = 重跑（rerun-failed-jobs 后的最新 attempt）
 	CreatedAt    time.Time
-	RunStartedAt time.Time // 最新 attempt 的开始时间；零值 = 未知（退回 CreatedAt）
+	RunStartedAt time.Time // 最新 attempt 的开始时间，零值表示未知
 	Jobs         []Job
 }
 
@@ -32,8 +30,10 @@ type Run struct {
 type Job struct {
 	ID          int64
 	Name        string
+	Status      string
+	Conclusion  string
 	CreatedAt   time.Time
-	StartedAt   time.Time // 零值 = 从未开跑
+	StartedAt   time.Time // queued 也可能带占位时间，需核对状态和 runner
 	CompletedAt time.Time
 	RunnerID    int64 // GitHub 注册 id：删机重建后名字可能复用（-01 反复从 01 起），id 必新
 	RunnerName  string
@@ -60,8 +60,7 @@ type Report struct {
 	Runs        int
 	RerunRuns   int // run_attempt > 1 的 run 数
 	JobsStarted int // 有效排队样本数（不含重跑排除）
-	// RerunExcludedJobs 是因重跑 started_at<created_at 而排除的 job 数
-	// （filter=latest 下未被重跑的 job 保留旧 attempt 的 started_at）。
+	// RerunExcludedJobs 统计时间失真或无法确认为最新尝试的重跑样本。
 	RerunExcludedJobs int
 	QueueWaitP50      time.Duration
 	QueueWaitP95      time.Duration
@@ -73,65 +72,74 @@ type Report struct {
 	ByJob             map[string]JobStat
 }
 
-// Compute 计算统计报告。runs 顺序任意（内部按时间排序后统计）。
+// started 要求状态、时间和 runner 归属共同佐证，排除 queued 占位和跳过的任务。
+func (j Job) started() bool {
+	return (j.Status == "in_progress" || j.Status == "completed") && j.Conclusion != "skipped" &&
+		(j.RunnerID != 0 || j.RunnerName != "") && !j.CreatedAt.IsZero() && !j.StartedAt.IsZero()
+}
+
+// Compute 计算统计报告。runs 和 jobs 顺序均不影响冷启首见判定。
 func Compute(repo string, runs []Run) Report {
 	rep := Report{Repo: repo, ByJob: map[string]JobStat{}}
 
-	// 按创建时间排序（冷启首见判定需要时序）。
-	sorted := append([]Run(nil), runs...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].CreatedAt.Before(sorted[j].CreatedAt) })
-
 	var queueWaits, runTotals []time.Duration
-	var coldWaits []time.Duration
-	seenRunner := map[string]bool{}
+	type runnerKey struct {
+		id   int64
+		name string
+	}
+	first := map[runnerKey]Job{}
 	perJob := map[string][]time.Duration{}
 
-	for _, r := range sorted {
+	for _, r := range runs {
 		if len(r.Jobs) == 0 {
 			continue
 		}
 		rep.Runs++
+		start := r.RunStartedAt
 		if r.RunAttempt > 1 {
 			rep.RerunRuns++
+		} else if start.IsZero() {
+			start = r.CreatedAt
 		}
 		var lastDone time.Time
 		for _, j := range r.Jobs {
-			if !j.StartedAt.IsZero() {
-				if j.StartedAt.Before(j.CreatedAt) {
-					// 重跑失真：旧 attempt 的 started_at + 新 attempt 的 created_at。
-					rep.RerunExcludedJobs++
-				} else {
-					w := j.StartedAt.Sub(j.CreatedAt)
-					queueWaits = append(queueWaits, w)
-					perJob[j.Name] = append(perJob[j.Name], w)
-					rep.JobsStarted++
-					// 冷启代理按 runner 注册身份判"新机器"：优先 runner_id（删机
-					// 重建后名字会复用，id 不会）；id 缺失时退回名字（不重数即漏数）。
-					key := j.RunnerName
-					if j.RunnerID != 0 {
-						key = fmt.Sprintf("id:%d", j.RunnerID)
-					}
-					if key != "" && !seenRunner[key] {
-						seenRunner[key] = true
-						coldWaits = append(coldWaits, w)
-					}
-				}
-			}
+			// 取消等未开跑的 job 仍可能决定 run 的结束时间。
 			if j.CompletedAt.After(lastDone) {
 				lastDone = j.CompletedAt
 			}
+			if !j.started() {
+				continue
+			}
+			if j.StartedAt.Before(j.CreatedAt) || (r.RunAttempt > 1 && (start.IsZero() || j.StartedAt.Before(start))) {
+				if r.RunAttempt > 1 {
+					rep.RerunExcludedJobs++
+				}
+				continue
+			}
+			w := j.StartedAt.Sub(j.CreatedAt)
+			queueWaits = append(queueWaits, w)
+			perJob[j.Name] = append(perJob[j.Name], w)
+			rep.JobsStarted++
+
+			// 删机重建可复用名字，优先按注册 id。重跑和并行 run 会打乱开跑顺序。
+			key := runnerKey{id: j.RunnerID}
+			if j.RunnerID == 0 {
+				key.name = j.RunnerName
+			}
+			prev, ok := first[key]
+			if !ok || j.StartedAt.Before(prev.StartedAt) || (j.StartedAt.Equal(prev.StartedAt) && j.CreatedAt.Before(prev.CreatedAt)) {
+				first[key] = j
+			}
 		}
-		if !lastDone.IsZero() {
-			start := r.RunStartedAt
-			if start.IsZero() {
-				start = r.CreatedAt
-			}
-			if d := lastDone.Sub(start); d > 0 {
-				runTotals = append(runTotals, d)
-			}
+		if !start.IsZero() && lastDone.After(start) {
+			runTotals = append(runTotals, lastDone.Sub(start))
 		}
 	}
 
+	coldWaits := make([]time.Duration, 0, len(first))
+	for _, j := range first {
+		coldWaits = append(coldWaits, j.StartedAt.Sub(j.CreatedAt))
+	}
 	rep.QueueWaitP50, rep.QueueWaitP95, rep.QueueWaitMax = distill(queueWaits)
 	rep.RunTotalP50, rep.RunTotalP95, rep.RunTotalMax = distill(runTotals)
 	rep.ColdStart.Samples = len(coldWaits)

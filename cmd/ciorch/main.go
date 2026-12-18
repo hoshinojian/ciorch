@@ -632,6 +632,7 @@ func convertJobs(jobs []githubapp.Job) []stats.Job {
 	for _, j := range jobs {
 		out = append(out, stats.Job{
 			ID: j.ID, Name: j.Name, CreatedAt: j.CreatedAt,
+			Status: j.Status, Conclusion: j.Conclusion,
 			StartedAt: j.StartedAt, CompletedAt: j.CompletedAt,
 			RunnerID: j.RunnerID, RunnerName: j.RunnerName,
 		})
@@ -641,13 +642,13 @@ func convertJobs(jobs []githubapp.Job) []stats.Job {
 
 func printReport(rep stats.Report, runsFetched int, since time.Duration) {
 	fmt.Printf("== %s（近 %s，%d 个 run）==\n", rep.Repo, since, runsFetched)
-	fmt.Printf("job 开跑数 %d\n", rep.JobsStarted)
+	fmt.Printf("有效开跑 job 数 %d\n", rep.JobsStarted)
 	fmt.Printf("排队等待   p50=%-8v p95=%-8v max=%v\n", rep.QueueWaitP50, rep.QueueWaitP95, rep.QueueWaitMax)
 	fmt.Printf("run 总时长 p50=%-8v p95=%-8v max=%v\n", rep.RunTotalP50, rep.RunTotalP95, rep.RunTotalMax)
-	fmt.Printf("冷启代理（新机器首 job 等待） n=%d avg=%v max=%v\n",
+	fmt.Printf("冷启代理（窗口内各 runner 首次有效开跑的等待） n=%d avg=%v max=%v\n",
 		rep.ColdStart.Samples, rep.ColdStart.Avg, rep.ColdStart.Max)
 	if rep.RerunRuns > 0 || rep.RerunExcludedJobs > 0 {
-		fmt.Printf("重跑 run %d（总时长按最新 attempt 起点）；因重跑排除 job %d 个（旧 attempt started_at 失真）\n",
+		fmt.Printf("重跑 run %d（总时长按最新 attempt 起点），因重跑排除 job %d 个（时间失真或无法确认属于最新 attempt）\n",
 			rep.RerunRuns, rep.RerunExcludedJobs)
 	}
 	names := make([]string, 0, len(rep.ByJob))
