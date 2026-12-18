@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -52,11 +53,16 @@ func (f *fakeBin) run(ctx context.Context, bin string, args ...string) ([]byte, 
 		if f.createErr {
 			return []byte(`{"batch":"b1","created":[],"errors":[{"account":"` + f.account + `","name":"","error":"DO 503"}]}`), nil
 		}
-		raw, _ := os.ReadFile(flags["-user-data"])
+		raw, err := os.ReadFile(flags["-user-data"])
+		if err != nil {
+			return nil, err
+		}
 		f.userData[flags["-user-data"]] = raw
 		start := 1
 		if s := flags["-start-index"]; s != "" {
-			fmt.Sscanf(s, "%d", &start)
+			if _, err := fmt.Sscanf(s, "%d", &start); err != nil {
+				return nil, err
+			}
 		}
 		f.nextID++
 		name := fmt.Sprintf("%s-%s-%s-%02d", flags["-name-prefix"], f.account, f.region, start)
@@ -73,7 +79,7 @@ func (f *fakeBin) run(ctx context.Context, bin string, args ...string) ([]byte, 
 		if f.listErr {
 			return []byte(`{"droplets":[],"errors":[{"account":"` + f.account + `","error":"token 失效"}]}`), nil
 		}
-		var kept []Droplet
+		kept := make([]Droplet, 0)
 		for _, d := range f.droplets {
 			for _, tg := range d.Tags {
 				if tg == flags["-tag"] {
@@ -152,15 +158,14 @@ func TestNamerByteIdenticalWithLegacy(t *testing.T) {
 		// 完成并留档；decide.NextName 随 PR ③ 删除，此处由字面期望值锁行为。
 	}
 	// 与旧 config.NamespacePattern 的活体比对已在 PR ②（#18）完成并留档；
-	// NamespacePattern 随 PR ④ 池化配置删除，此处由字面值锁行为。
-	if want := `^ci-nms-team2-ci-sgp1-\d{2}$`; n.Pattern("ci-nms") != want {
+	// 序号扩至三位时仍须接受 Next 生成的机器名。
+	if want := `^ci-nms-team2-ci-sgp1-\d{2,}$`; n.Pattern("ci-nms") != want {
 		t.Errorf("Pattern 字面值：%q want %q", n.Pattern("ci-nms"), want)
 	}
 }
 
-// Create 传给 vpsctl 的 argv 与旧实现完全一致（不带 -wait；-only/-start-index/
-// -tags/-user-data 原样；cloud-init 文件按机器名落盘）。
-func TestCreateArgvMatchesLegacy(t *testing.T) {
+// Create 在既有标签后追加池标记，保留原有参数，不带 -wait。
+func TestCreateArgvWithPoolTag(t *testing.T) {
 	p, bin, dir := newTestProvider(t)
 	name := p.Namer().Next("ci-nms", nil)
 	if name != "ci-nms-team2-ci-sgp1-01" {
@@ -177,12 +182,12 @@ func TestCreateArgvMatchesLegacy(t *testing.T) {
 		"create", "-accounts", "/tmp/vpsctl-accounts.json",
 		"-only", "team2-ci", "-region", "sgp1", "-size", "c2-4vcpu-8gb",
 		"-image", "ubuntu-24-04-x64", "-name-prefix", "ci-nms",
-		"-count", "1", "-tags", "ciorch,ciorch-r-nms-abcdef12",
+		"-count", "1", "-tags", "ciorch,ciorch-r-nms-abcdef12," + poolTag(p.pool),
 		"-user-data", filepath.Join(dir, name+".yaml"),
 		"-start-index", "1",
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("argv 与旧实现不一致：\n got %v\nwant %v", got, want)
+		t.Fatalf("argv 不符：\n got %v\nwant %v", got, want)
 	}
 	for _, a := range got {
 		if a == "-wait" {
@@ -364,5 +369,13 @@ func TestFactoryDefaults(t *testing.T) {
 	vp.opt.PreferPrivateIP = &f
 	if vp.opt.preferPrivateIP() {
 		t.Fatal("显式 false 应关掉私网优先")
+	}
+}
+
+func TestNamerOwnsNextAfter99(t *testing.T) {
+	n := namer{account: "a", region: "sgp1"}
+	name := n.Next("ci-demo", []string{"ci-demo-a-sgp1-99"})
+	if !regexp.MustCompile(n.Pattern("ci-demo")).MatchString(name) {
+		t.Errorf("新生成的名字不在命名空间: %s", name)
 	}
 }

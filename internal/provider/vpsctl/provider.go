@@ -7,11 +7,13 @@ package vpsctl
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -84,6 +86,9 @@ func Factory(pool string, raw json.RawMessage, env machine.Env) (machine.Provide
 			return nil, fmt.Errorf("pools.%s.vpsctl.%s：必填", pool, c.key)
 		}
 	}
+	if !validSelector(o.Account) {
+		return nil, fmt.Errorf("pools.%s.vpsctl.account：只允许一个账号", pool)
+	}
 	if !regionRe.MatchString(o.Region) {
 		return nil, fmt.Errorf("pools.%s.vpsctl.region：%q 不是 DO region slug 形式", pool, o.Region)
 	}
@@ -149,10 +154,13 @@ func (p *Provider) Create(ctx context.Context, req machine.CreateRequest) (machi
 	d, err := p.client.Create(ctx, CreateOpts{
 		Account: p.opt.Account, Region: p.opt.Region, Size: p.opt.Size, Image: p.opt.buildImage(),
 		NamePrefix: prefix, StartIndex: start,
-		Tags: req.Tags, UserDataFile: path,
+		Tags: append(slices.Clone(req.Tags), poolTag(p.pool)), UserDataFile: path,
 	})
 	if err != nil {
 		return machine.Machine{}, err // user-data 留存
+	}
+	if d.Name != req.Name {
+		return machine.Machine{}, fmt.Errorf("%w: 建机返回名称 %q，期望 %q", machine.ErrCreateUnknown, d.Name, req.Name)
 	}
 	_ = os.Remove(path)
 	return p.toMachine(d), nil
@@ -177,7 +185,15 @@ func (p *Provider) List(ctx context.Context, tag string) ([]machine.Machine, err
 	}
 	out := make([]machine.Machine, 0, len(ds))
 	for _, d := range ds {
-		out = append(out, p.toMachine(d))
+		if d.CreatedAt.IsZero() {
+			return nil, fmt.Errorf("机器 %s 缺少创建时间，无法计算寿命", d.ID)
+		}
+		m := p.toMachine(d)
+		// 仓级观察不能把旧池的机器认成本池，也不能把归属不符解释为机器已消失。
+		if tag != "ciorch" && m.OutsidePool {
+			return nil, fmt.Errorf("机器 %s 与池 %s 的区域、规格或归属标记不符", m.ID, p.pool)
+		}
+		out = append(out, m)
 	}
 	return out, nil
 }
@@ -192,6 +208,26 @@ func (p *Provider) FailNextList() { p.failList.Store(true) }
 // HourlyCostHint 实现 machine.CostHinter（空池估价透出给预算层）。
 func (p *Provider) HourlyCostHint() float64 { return p.opt.HourlyCostHint }
 
+const poolTagPrefix = "ciorch-p-"
+
+// 新机用稳定、合法的标记区分同账号同规格的池。旧机仍可由区域和规格确定归属。
+func poolTag(pool string) string {
+	sum := sha256.Sum256([]byte(pool))
+	return fmt.Sprintf("%s%x", poolTagPrefix, sum[:8])
+}
+
+func (p *Provider) matches(d Droplet) bool {
+	if (d.Region != "" && d.Region != p.opt.Region) || (d.Size != "" && d.Size != p.opt.Size) {
+		return false
+	}
+	for _, tag := range d.Tags {
+		if strings.HasPrefix(tag, poolTagPrefix) && tag != poolTag(p.pool) {
+			return false
+		}
+	}
+	return true
+}
+
 // toMachine 把 vpsctl 视图折成提供商无关视图。Addr：私网优先（可配），
 // 缺私网用公网，都缺为空（engine 侧跳过 ssh）。
 func (p *Provider) toMachine(d Droplet) machine.Machine {
@@ -199,14 +235,25 @@ func (p *Provider) toMachine(d Droplet) machine.Machine {
 	if p.opt.preferPrivateIP() && d.IPv4Private != "" {
 		addr = d.IPv4Private
 	}
+	hourly := d.PriceMonthly / hoursPerMonth
+	if hourly <= 0 {
+		hourly = p.opt.HourlyCostHint
+	}
+	account := p.opt.Account
+	if d.AccountAliasOf != "" {
+		account = d.AccountAliasOf
+	}
+	// 配置文件只参与区分不同文件中同名的账号；无需读取配置或跨进程传递凭据。
+	scope := p.Kind() + "\x00" + d.Provider + "\x00" + filepath.Clean(p.opt.AccountsFile) + "\x00" + account
 	return machine.Machine{
+		Scope: fmt.Sprintf("%x", sha256.Sum256([]byte(scope))), OutsidePool: !p.matches(d),
 		Pool: p.pool, ID: d.ID, Name: d.Name, CreatedAt: d.CreatedAt,
-		Addr: addr, HourlyCost: d.PriceMonthly / hoursPerMonth, Tags: d.Tags,
+		Addr: addr, HourlyCost: hourly, Tags: d.Tags,
 	}
 }
 
 // namer 是 vpsctl 池的命名规则：{prefix}-{account}-{region}-NN。
-// 与旧 decide.NextName / config.NamespacePattern 逐字节一致（有一致性测试）。
+// 序号至少两位，超过 99 继续递增。
 type namer struct {
 	account, region string
 }
@@ -230,7 +277,7 @@ func (n namer) Next(prefix string, existing []string) string {
 
 // Pattern 返回本池"属于这个前缀"的名字正则（命名空间外绝不触碰）。
 func (n namer) Pattern(prefix string) string {
-	return fmt.Sprintf(`^%s-%s-%s-\d{2}$`,
+	return fmt.Sprintf(`^%s-%s-%s-\d{2,}$`,
 		regexp.QuoteMeta(prefix), regexp.QuoteMeta(n.account), regexp.QuoteMeta(n.region))
 }
 

@@ -2,8 +2,12 @@ package vpsctl
 
 import (
 	"context"
+	"errors"
+	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/hoshinojian/ciorch/internal/machine"
 )
 
 func fakeRun(out string, captured *[]string) func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -79,5 +83,75 @@ func TestDeleteConfirmGate(t *testing.T) {
 	c.Run = fakeRun(`[{"account":"a","id":"1","ok":false,"error":"not found"}]`, nil)
 	if err := c.Delete(context.Background(), "a", "1"); err == nil {
 		t.Fatal("ok=false 应报错")
+	}
+}
+
+func TestRejectMalformedAndFailedReplies(t *testing.T) {
+	c := NewClient("/fake", "")
+	for _, body := range []string{"null", "{}", `{"droplets":null}`, `{"droplets":[{"account":"other","id":"1","name":"n","tags":["ci"]}]}`, `{"droplets":[{"account":"a","id":"1","name":"n","tags":["other"]}]}`} {
+		c.Run = fakeRun(body, nil)
+		if _, err := c.ListByTag(t.Context(), "ci", "a"); err == nil {
+			t.Errorf("不完整或越界 list 应报错: %s", body)
+		}
+	}
+	for _, body := range []string{"null", "[]", `[{"account":"b","id":"1","ok":true}]`, `[{"account":"a","id":"2","ok":true}]`, `[{"account":"a","id":"1","ok":true},{"account":"a","id":"1","ok":true}]`} {
+		c.Run = fakeRun(body, nil)
+		if err := c.Delete(t.Context(), "a", "1"); err == nil {
+			t.Errorf("错误回执不能确认删除: %s", body)
+		}
+	}
+	c.Run = func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+		out := map[string]string{"list": `{"droplets":[]}`, "create": `{"created":[{"account":"a","id":"1","name":"n"}]}`, "delete": `[{"account":"a","id":"1","ok":true}]`}
+		return []byte(out[args[0]]), context.DeadlineExceeded
+	}
+	if _, err := c.ListByTag(t.Context(), "ci", "a"); err == nil {
+		t.Error("失败的 list 不能当成空池")
+	}
+	if _, err := c.Create(t.Context(), CreateOpts{Account: "a", UserDataFile: "f"}); err == nil {
+		t.Error("不能忽略 create 退出码")
+	}
+	if err := c.Delete(t.Context(), "a", "1"); err == nil {
+		t.Error("不能忽略 delete 退出码")
+	}
+}
+
+func TestAccountScope(t *testing.T) {
+	c := NewClient("/fake", "")
+	var calls []string
+	c.Run = fakeRun(`[{"account":"a","id":"1","ok":true}]`, &calls)
+	for _, account := range []string{"", "  ", "a,b"} {
+		_, _ = c.Create(t.Context(), CreateOpts{Account: account, UserDataFile: "f"})
+	}
+	if len(calls) != 0 {
+		t.Errorf("建机前应拒绝无效账号: %v", calls)
+	}
+	if err := c.Delete(t.Context(), "a", "1"); err != nil || !strings.Contains(calls[len(calls)-1], "-only a ") {
+		t.Fatalf("删除应仅盘点指定账号: %v %v", calls, err)
+	}
+}
+
+func TestUncertainCreate(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		err        error
+		unknown    bool
+	}{
+		{"explicit", `{"errors":[{"account":"a","error":"503","outcome_unknown":true}]}`, errors.New("exit"), true},
+		{"old client", `{"errors":[{"account":"a","error":"POST /droplets: 提交结果未知，请先核对云端状态: 503"}]}`, nil, true},
+		{"quota", `{"errors":[{"account":"a","error":"quota exceeded"}]}`, errors.New("exit"), false},
+		{"empty", "", context.DeadlineExceeded, true},
+		{"missing binary", "", &exec.Error{Name: "fixture", Err: exec.ErrNotFound}, false},
+		{"truncated", `{"created":`, nil, true},
+		{"ambiguous", `{"created":[],"errors":[]}`, nil, true},
+		{"wrong account", `{"created":[{"account":"b","name":"n","id":"1"}]}`, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient("fixture", "")
+			c.Run = func(context.Context, string, ...string) ([]byte, error) { return []byte(tc.body), tc.err }
+			_, err := c.Create(t.Context(), CreateOpts{Account: "a", UserDataFile: "fixture"})
+			if err == nil || errors.Is(err, machine.ErrCreateUnknown) != tc.unknown {
+				t.Fatalf("err=%v, want unknown=%t", err, tc.unknown)
+			}
+		})
 	}
 }
