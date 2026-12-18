@@ -271,7 +271,7 @@ func TestPartialFailureKeepsOtherLegs(t *testing.T) {
 		failRuns: errors.New("TLS handshake timeout"),
 	}
 	vps := newFakePool()
-	vps.Seed(machine.Machine{Pool: "go-heavy", ID: "7", Name: "ci-nms-team2-ci-sgp1-01", CreatedAt: now.Add(-10 * time.Minute), Tags: []string{repo1().Tag()}})
+	vps.Seed(machine.Machine{Pool: "go-heavy", ID: "7", Name: "ci-nms-01", CreatedAt: now.Add(-10 * time.Minute), Tags: []string{repo1().Tag()}})
 	obs, err := collector(gh, vps, nil).Collect(context.Background(), repo1(), prof())
 	if err == nil {
 		t.Fatal("失败腿应带回首错")
@@ -297,5 +297,107 @@ func TestMachineQueryUsesRepoTag(t *testing.T) {
 	}
 	if len(pool.ListedTags) == 0 || pool.ListedTags[0] != repo1().Tag() {
 		t.Fatalf("应按仓 tag 列机：%v", pool.ListedTags)
+	}
+}
+
+func TestWebhookCannotReviveCompletedWork(t *testing.T) {
+	cache := NewJobCache()
+	repo := repo1().Repo
+	gh := &fakeGH{runs: []githubapp.Run{{ID: 100, Status: "completed"}, {ID: 101, Status: "in_progress"}}, jobs: map[int64][]githubapp.Job{101: {j(2, "completed", now.Add(-time.Hour), "ci"), j(3, "in_progress", now.Add(-time.Hour), "ci")}}}
+	for id, run := range map[int64]int64{1: 100, 2: 101, 3: 101} {
+		cache.Put(JobCacheEntry{Repo: repo, UpdatedAt: now, Job: Job{ID: id, RunID: run, Status: "queued", Labels: []string{"ci"}}})
+	}
+	o, err := collector(gh, newFakePool(), cache).Collect(t.Context(), repo1(), prof())
+	if err != nil || len(o.Jobs) != 1 || o.Jobs[0].ID != 3 || o.Jobs[0].Status != "in_progress" || o.PendingJobs != 0 {
+		t.Fatalf("过期 webhook 覆盖轮询: %+v %v", o, err)
+	}
+}
+
+func TestCacheOrderScopeAndExpiry(t *testing.T) {
+	c := NewJobCache()
+	put := func(repo, status string, at time.Time) {
+		c.Put(JobCacheEntry{Repo: repo, UpdatedAt: at, Job: Job{ID: 1, Status: status}})
+	}
+	put("a", "completed", now)
+	put("a", "queued", now.Add(time.Second))
+	put("b", "queued", now)
+	for repo, want := range map[string]string{"a": "completed", "b": "queued"} {
+		if got := c.Snapshot(now, repo); len(got) != 1 || got[0].Job.Status != want {
+			t.Errorf("%s: %v", repo, got)
+		}
+	}
+	c.Snapshot(now.Add(3*time.Hour), "a")
+	if len(c.entries) != 0 {
+		t.Error("过期条目应释放")
+	}
+}
+
+func TestDuplicateMachineNamesFreezeObservation(t *testing.T) {
+	pool := newFakePool()
+	for _, id := range []string{"old", "new"} {
+		pool.Seed(machine.Machine{ID: id, Name: "ci-nms-01", Tags: []string{repo1().Tag()}})
+	}
+	got, err := collector(&fakeGH{}, pool, nil).Collect(t.Context(), repo1(), prof())
+	if err == nil || got.Complete || got.MachinesOK || len(got.Machines) != 0 {
+		t.Fatalf("同名不同 ID 不能当作完整清单: err=%v obs=%+v", err, got)
+	}
+}
+
+func TestOwnershipRequiresMatchingNameAndTags(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		valid bool
+	}{
+		{"ci-nms-01", nil, true},
+		{"ci-other-01", nil, false},
+		{"ci-nms-01", []string{"ciorch-host"}, false},
+		{"ci-nms-01", []string{"ciorch-r-another-repo"}, false},
+	} {
+		pool := newFakePool()
+		pool.Seed(machine.Machine{ID: "1", Name: tc.name, Tags: append([]string{"ciorch", repo1().Tag()}, tc.extra...)})
+		got, err := collector(&fakeGH{}, pool, nil).Collect(t.Context(), repo1(), prof())
+		if got.Complete != tc.valid || got.MachinesOK != tc.valid || (err == nil) != tc.valid || (len(got.Machines) != 0) != tc.valid {
+			t.Errorf("name=%s tags=%v complete=%v machines=%d err=%v", tc.name, tc.extra, got.Complete, len(got.Machines), err)
+		}
+	}
+}
+
+func TestCompletedRunCannotRestoreOldQueueAfterRerun(t *testing.T) {
+	cache := NewJobCache()
+	gh := &fakeGH{runs: []githubapp.Run{{ID: 100, RunAttempt: 1, Status: "completed"}}}
+	c := collector(gh, newFakePool(), cache)
+	old := now.Add(-30 * time.Minute)
+	cache.Put(JobCacheEntry{Repo: repo1().Repo, UpdatedAt: old, Job: Job{ID: 1, RunID: 100, Status: "queued", CreatedAt: old, Labels: []string{"ci"}}})
+	if o, err := c.Collect(t.Context(), repo1(), prof()); err != nil || len(o.Jobs) > 0 {
+		t.Fatalf("已结束 run 不应有任务: %+v %v", o.Jobs, err)
+	}
+	gh.runs[0] = githubapp.Run{ID: 100, RunAttempt: 2, Status: "queued"}
+	gh.jobs = map[int64][]githubapp.Job{100: {j(2, "queued", now, "ci")}}
+	if o, err := c.Collect(t.Context(), repo1(), prof()); err != nil || len(o.Jobs) != 1 || o.Jobs[0].ID != 2 {
+		t.Fatalf("重跑重复计入旧尝试: %+v %v", o.Jobs, err)
+	}
+}
+
+func TestRerunWebhookAttemptIsolation(t *testing.T) {
+	cache := NewJobCache()
+	put := func(id int64, attempt int) {
+		cache.Put(JobCacheEntry{Repo: repo1().Repo, RunAttempt: attempt, UpdatedAt: now, Job: Job{ID: id, RunID: 100, Status: "queued", CreatedAt: now, Labels: []string{"ci"}}})
+	}
+	put(2, 2) // 新尝试先于 REST 到达
+	gh := &fakeGH{runs: []githubapp.Run{{ID: 100, RunAttempt: 1, Status: "completed"}}}
+	c := collector(gh, newFakePool(), cache)
+	if o, err := c.Collect(t.Context(), repo1(), prof()); err != nil || len(o.Jobs) != 1 || o.Jobs[0].ID != 2 {
+		t.Errorf("不得误清已到达的新尝试: %+v %v", o.Jobs, err)
+	}
+	gh.runs[0] = githubapp.Run{ID: 100, RunAttempt: 2, Status: "in_progress"}
+	put(1, 1) // 旧尝试重复投递
+	put(3, 0) // 缺少尝试号，且 REST 最新尝试没有此 job
+	if o, err := c.Collect(t.Context(), repo1(), prof()); err != nil || len(o.Jobs) != 1 || o.Jobs[0].ID != 2 {
+		t.Errorf("旧 webhook 或无法确认的 job 不得参与重跑扩容: %+v %v", o.Jobs, err)
+	}
+	gh.runs = nil // run 离开查询窗口后，旧缓存也不能再次出现
+	if o, err := c.Collect(t.Context(), repo1(), prof()); err != nil || len(o.Jobs) != 1 || o.Jobs[0].ID != 2 {
+		t.Errorf("已淘汰的旧排队不能因 run 离开窗口而恢复: %+v %v", o.Jobs, err)
 	}
 }
