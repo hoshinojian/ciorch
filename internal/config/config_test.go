@@ -81,6 +81,7 @@ func TestLoadValidationErrors(t *testing.T) {
 		name, want string
 		body       string
 	}{
+		{"负数诊断限额", "llm.max_calls", strings.Replace(validCfg, `"state_dir":`, `"llm":{"max_calls_per_day":-1},"state_dir":`, 1)},
 		{"未知 provider", "未知 provider", strings.ReplaceAll(validCfg, "fakeprov", "no-such")},
 		{"实现子对象与 provider 不同名", "不匹配", strings.Replace(validCfg, `"fakeprov": {"account": "team2-ci"}`, `"otherprov": {"account": "x"}`, 1)},
 		{"私有配置缺失", "缺配置子对象", strings.Replace(validCfg, ",\n      \"fakeprov\": {\"account\": \"team2-ci\"}", "", 1)},
@@ -203,7 +204,9 @@ func TestResolveTokenPriority(t *testing.T) {
 	}
 	t.Setenv("CIORCH_TOKEN", "")
 	path := filepath.Join(t.TempDir(), "tok")
-	os.WriteFile(path, []byte("  FILE_TOKEN_1234567 \n"), 0o600)
+	if err := os.WriteFile(path, []byte("  FILE_TOKEN_1234567 \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	c := &Config{TokenFile: path}
 	if tok, _ := ResolveToken(c, "", gh); tok != "FILE_TOKEN_1234567" {
 		t.Fatalf("token_file 应去空白，got %q", tok)
@@ -244,4 +247,14 @@ func validCfgWithToken() string {
 func validCfgWithApp() string {
 	return strings.Replace(validCfg, `"state_dir"`,
 		"\"github_app\": {\"app_id\": 123456, \"private_key_file\": \"/etc/ciorch/app.pem\", \"webhook_secret_file\": \"/etc/ciorch/webhook.secret\"},\n  \"state_dir\"", 1)
+}
+
+func TestOrphanIssueRepo(t *testing.T) {
+	for _, dest := range []string{"", "owner/alerts", "invalid", "two/extra/slashes"} {
+		raw := strings.Replace(validCfg, `"state_dir":`, `"orphan_issue_repo":"`+dest+`","state_dir":`, 1)
+		_, err := Load(write(t, raw))
+		if (err == nil) != (dest == "" || dest == "owner/alerts") {
+			t.Errorf("orphan_issue_repo=%q, err=%v", dest, err)
+		}
+	}
 }

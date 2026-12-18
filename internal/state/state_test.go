@@ -30,7 +30,7 @@ func TestSaveLoadRoundtripAtomic(t *testing.T) {
 		t.Fatalf("文件应 0600: %v", fi.Mode())
 	}
 	// 无 tmp 残留（原子写完成）
-	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
 		t.Fatal("tmp 应已 rename")
 	}
 }
@@ -67,9 +67,11 @@ func TestLockExcludesSecond(t *testing.T) {
 		t.Fatal("第二把锁应失败（防双开）")
 	}
 	unlock()
-	if _, err := Lock(path); err != nil {
+	again, err := Lock(path)
+	if err != nil {
 		t.Fatalf("释放后应可再取: %v", err)
 	}
+	again()
 }
 
 // 并发 Save 不产生交错损坏（原子写）。
@@ -80,7 +82,9 @@ func TestSaveConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_ = Save(path, payload{A: i, B: "same"})
+			if err := Save(path, payload{A: i, B: strings.Repeat("x", i*4096+1)}); err != nil {
+				t.Errorf("写入 %d 失败: %v", i, err)
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -88,7 +92,7 @@ func TestSaveConcurrent(t *testing.T) {
 	if _, err := Load(path, &got); err != nil {
 		t.Fatalf("并发写后应可解析: %v", err)
 	}
-	if got.B != "same" {
-		t.Fatalf("内容不对: %+v", got)
+	if got.B != strings.Repeat("x", got.A*4096+1) {
+		t.Fatalf("内容不对: A=%d B 长度=%d", got.A, len(got.B))
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -130,6 +131,7 @@ type Config struct {
 	Global            GlobalCfg          `json:"global"`
 	LLM               LLMCfg             `json:"llm"`
 	MaintainerLogin   string             `json:"maintainer_login"`
+	OrphanIssueRepo   string             `json:"orphan_issue_repo"` // 无归属机器的告警目标，空值仅记本地日志
 	Profiles          map[string]Profile `json:"profiles"`
 	Repos             []RepoEntry        `json:"repos"`
 	TokenFile         string             `json:"token_file"` // 阶段 1-2 临时 token 源（App 认证前）
@@ -203,6 +205,14 @@ func checkLegacyFields(raw []byte) error {
 		len(hits), strings.Join(hits, "\n  - "))
 }
 
+// RuntimeDir 隔离只读预演的数据。进程互斥锁仍使用共同的 StateDir。
+func (c *Config) RuntimeDir(shadow bool) string {
+	if shadow && c.StateDir != "" {
+		return filepath.Join(c.StateDir, "shadow")
+	}
+	return c.StateDir
+}
+
 func (c *Config) validate() error {
 	// 认证源二选一（§3.4.2）：GitHub App 与 PAT token_file 同时配置即错
 	appCfg := c.GitHubApp.AppID != 0 || c.GitHubApp.PrivateKeyFile != ""
@@ -210,6 +220,9 @@ func (c *Config) validate() error {
 		return fmt.Errorf("github_app 与 token_file 只能二选一（App 为生产路径，token_file 为开发备选）")
 	}
 
+	if c.OrphanIssueRepo != "" && !repoRe.MatchString(c.OrphanIssueRepo) {
+		return fmt.Errorf("orphan_issue_repo 须为 owner/name 或留空")
+	}
 	if c.StateDir == "" {
 		return fmt.Errorf("state_dir：必填（状态与 cloud-init 落盘的根目录）")
 	}
@@ -292,6 +305,9 @@ func (c *Config) validate() error {
 	}
 	if c.Global.MaxMachines < maxRunners {
 		return fmt.Errorf("global.max_machines（%d）：必须 ≥ 任一仓的 max_runners（最大 %d）", c.Global.MaxMachines, maxRunners)
+	}
+	if c.LLM.MaxCallsPerDay < 0 || c.LLM.MaxCallsPerIncident < 0 {
+		return fmt.Errorf("llm.max_calls_per_day 和 llm.max_calls_per_incident 不能为负数")
 	}
 	if c.Global.DailyBudgetUSD <= 0 {
 		return fmt.Errorf("global.daily_budget_usd：必须 >0（钱有硬上限，§2.2 原则 10）")
