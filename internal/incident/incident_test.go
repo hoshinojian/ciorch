@@ -2,7 +2,9 @@ package incident
 
 import (
 	"context"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -94,7 +96,7 @@ type fakeExec struct {
 	reruns   []int64
 }
 
-func (f *fakeExec) HumanCleared(repo string) {
+func (f *fakeExec) HumanCleared(repo, kind, subject string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cleared = append(f.cleared, repo)
@@ -157,7 +159,7 @@ func (c *testClock) Now() time.Time { return c.t }
 func newMgr(t *testing.T, issues *fakeIssues, exec *fakeExec) (*Manager, *testClock) {
 	t.Helper()
 	m := New(issues, exec, Options{MaintainerLogin: "maintainer"}, t.TempDir(), nil)
-	m.Log.SetOutput(os.NewFile(0, os.DevNull))
+	m.Log.SetOutput(io.Discard)
 	clock := &testClock{t: t0}
 	m.Now = clock.Now
 	return m, clock
@@ -203,11 +205,12 @@ func TestRecoveryAfterQuietRounds(t *testing.T) {
 	issues, exec := &fakeIssues{}, &fakeExec{}
 	m, _ := newMgr(t, issues, exec)
 	_ = m.Handle(context.Background(), "o/r", actA("m1", "假活"))
+	m.Tick(t.Context(), "o/r")          // 本轮仍有故障报告，不计入安静轮数
 	m.Tick(context.Background(), "o/r") // quiet 1：不恢复
 	if inc := m.incidents[Key{"o/r", "A", "m1"}]; inc.State == StateResolved {
 		t.Fatal("1 轮安静不应恢复")
 	}
-	m.Tick(context.Background(), "o/r") // quiet 2 → resolved
+	m.Tick(t.Context(), "o/r") // quiet 2 → resolved
 	inc := m.incidents[Key{"o/r", "A", "m1"}]
 	if inc.State != StateResolved {
 		t.Fatalf("2 轮安静应 resolved：%s", inc.State)
@@ -238,6 +241,7 @@ func TestReuseIssueWithin24h(t *testing.T) {
 	issues, exec := &fakeIssues{}, &fakeExec{}
 	m, clock := newMgr(t, issues, exec)
 	_ = m.Handle(context.Background(), "o/r", actA("m1", "r"))
+	m.Tick(t.Context(), "o/r") // 本轮仍有故障报告，不计入安静轮数
 	m.Tick(context.Background(), "o/r")
 	m.Tick(context.Background(), "o/r") // resolved
 	clock.t = t0.Add(10 * time.Hour)    // 24h 内复发
@@ -248,6 +252,7 @@ func TestReuseIssueWithin24h(t *testing.T) {
 	if len(issues.comments[1]) != 2 || !strings.Contains(issues.comments[1][1], "再次出现") {
 		t.Fatalf("复用应追加评论：%v", issues.comments[1])
 	}
+	m.Tick(t.Context(), "o/r") // 本轮仍有故障报告，不计入安静轮数
 	m.Tick(context.Background(), "o/r")
 	m.Tick(context.Background(), "o/r") // 再次恢复
 
@@ -328,6 +333,7 @@ func TestDryRunNoSideEffects(t *testing.T) {
 	if err := m.Handle(context.Background(), "o/r", actA("m1", "r")); err != nil {
 		t.Fatal(err)
 	}
+	m.Tick(t.Context(), "o/r") // 本轮仍有故障报告，不计入安静轮数
 	m.Tick(context.Background(), "o/r")
 	m.Tick(context.Background(), "o/r")
 	if len(issues.created)+len(issues.comments)+len(issues.closed)+len(issues.reopened)+len(issues.ensured) != 0 {
@@ -415,6 +421,7 @@ func TestHumanResolvedIgnoresAlreadyResolved(t *testing.T) {
 	issues, exec := &fakeIssues{}, &fakeExec{}
 	m, _ := newMgr(t, issues, exec)
 	_ = m.Handle(context.Background(), "o/r", actA("m1", "r"))
+	m.Tick(t.Context(), "o/r") // 本轮仍有故障报告，不计入安静轮数
 	m.Tick(context.Background(), "o/r")
 	m.Tick(context.Background(), "o/r") // 自动恢复 → resolved + 关闭 issue
 	// 回声 webhook：不应产生任何人工清理
@@ -448,5 +455,93 @@ func TestRestoreThenHumanResolved(t *testing.T) {
 	}
 	if len(exec2.cleared) != 1 {
 		t.Fatal("重启恢复后人工关闭应清熔断")
+	}
+}
+
+func TestPrivateIncidentLog(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	m := New(nil, nil, Options{}, dir, nil)
+	m.NoteRemedy("owner/repo", "A", "runner", "done")
+	for path, mode := range map[string]os.FileMode{dir: 0o700, m.jsonlPath: 0o600} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != mode {
+			t.Errorf("日志权限 %s: %o, want %o", path, info.Mode().Perm(), mode)
+		}
+	}
+}
+
+type flakyIssues struct {
+	*fakeIssues
+	failCreate, failReopen bool
+}
+
+func (f *flakyIssues) CreateIssue(ctx context.Context, repo, title, body string, labels []string) (githubapp.Issue, error) {
+	if f.failCreate {
+		f.failCreate = false
+		return githubapp.Issue{}, context.DeadlineExceeded
+	}
+	return f.fakeIssues.CreateIssue(ctx, repo, title, body, labels)
+}
+
+func (f *flakyIssues) ReopenIssue(ctx context.Context, repo string, num int64) error {
+	if f.failReopen {
+		f.failReopen = false
+		return context.DeadlineExceeded
+	}
+	return f.fakeIssues.ReopenIssue(ctx, repo, num)
+}
+
+func TestOpenFailureCanRetry(t *testing.T) {
+	m, _ := newMgr(t, &fakeIssues{}, &fakeExec{})
+	api := &flakyIssues{fakeIssues: &fakeIssues{}, failCreate: true, failReopen: true}
+	m.Issues = api
+	call := func() error { return m.Handle(t.Context(), "o/r", actA("m", "r")) }
+	if call() == nil {
+		t.Fatal("开单失败应上报")
+	}
+	if err := call(); err != nil || len(api.created) != 1 {
+		t.Fatalf("开单失败后重复告警不能丢: err=%v created=%v", err, api.created)
+	}
+	m.HumanResolved("o/r", 1)
+	if call() == nil {
+		t.Fatal("重开失败应上报")
+	}
+	if err := call(); err != nil || len(api.reopened) != 1 || len(api.created) != 1 {
+		t.Fatalf("重开失败后应复用原单: %+v %v", api, err)
+	}
+}
+
+type retryCloseIssues struct {
+	*fakeIssues
+	tries int
+}
+
+func (f *retryCloseIssues) CloseIssue(ctx context.Context, repo string, number int64) error {
+	f.tries++
+	if f.tries == 1 {
+		return io.ErrUnexpectedEOF
+	}
+	return f.fakeIssues.CloseIssue(ctx, repo, number)
+}
+
+func TestRetryCloseAfterQuiet(t *testing.T) {
+	issues := &retryCloseIssues{fakeIssues: &fakeIssues{}}
+	m, _ := newMgr(t, issues.fakeIssues, &fakeExec{})
+	m.Issues = issues
+	if err := m.Handle(t.Context(), "o/r", actA("m1", "假活")); err != nil {
+		t.Fatal(err)
+	}
+	for range 1 + quietRoundsToResolve {
+		m.Tick(t.Context(), "o/r")
+	}
+	if !m.HasActive("o/r") || issues.tries != 1 {
+		t.Fatal("关单失败仍需保留活动事故")
+	}
+	m.Tick(t.Context(), "o/r")
+	if m.HasActive("o/r") || issues.tries != 2 || len(issues.closed) != 1 || len(issues.comments[1]) != 1 {
+		t.Fatalf("自动关单应重试且只发一次恢复评论，尝试 %d 次，关单 %v，评论 %d 条", issues.tries, issues.closed, len(issues.comments[1]))
 	}
 }

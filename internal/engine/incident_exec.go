@@ -19,10 +19,13 @@ import (
 // 见 engine.go 的接口定义（本注释仅说明依赖来源）。
 
 // HumanCleared 人工关闭 issue 后：清熔断、解除 pause/池覆写、CreateFailStreak=0。
-func (e *Engine) HumanCleared(repo string) {
+func (e *Engine) HumanCleared(repo, kind, subject string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	st := e.States[repo]
+	if kind == "I" && subject != "" && subject == st.PendingCreate.Key {
+		st.PendingCreate = machine.PendingCreate{}
+	}
 	decide.BreakerReset(&st)
 	st.CreateFailStreak = 0
 	st.CreateBackoffUntil = time.Time{}

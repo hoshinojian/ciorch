@@ -126,7 +126,7 @@ func TestHumanClearedResetsState(t *testing.T) {
 	}
 	e.PauseRepo("o/r", time.Hour)
 	e.Now = func() time.Time { return tnow }
-	e.HumanCleared("o/r")
+	e.HumanCleared("o/r", "", "")
 	st := e.States["o/r"]
 	if st.Breaker.State != "closed" || st.Breaker.Fails != 0 || st.CreateFailStreak != 0 || !st.CreateBackoffUntil.IsZero() {
 		t.Fatalf("应清熔断/退避：%+v", st)

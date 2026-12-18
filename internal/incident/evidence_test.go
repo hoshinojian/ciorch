@@ -85,7 +85,7 @@ func TestValidateContextDowngradesActionOnBadMachine(t *testing.T) {
 	m, _ := newMgr(t, &fakeIssues{}, &fakeExec{})
 	inc := &Incident{Repo: "o/r", Type: "C", Subject: "ci-nms-team2-ci-sgp1-01"}
 
-	vc := m.validateContext(context.Background(), inc, ev)
+	vc := m.validateContext(inc, ev)
 	if len(vc.OwnedMachines) != 0 {
 		t.Fatalf("Bad 机器不应在可下手列表：%v", vc.OwnedMachines)
 	}

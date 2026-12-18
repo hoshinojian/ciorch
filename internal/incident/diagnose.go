@@ -23,7 +23,7 @@ type LLMClient interface {
 // 动作仍受 §3.7 配额/预算约束（replace 无配额时执行面自行降级为 drain 后再建）。
 type Executor interface {
 	// HumanCleared 人工关闭 issue 后的清理：清熔断、解除 pause、CreateFailStreak=0。
-	HumanCleared(repo string)
+	HumanCleared(repo, kind, subject string)
 	// RestartRunner 经 ssh 重启机器上的 runner 服务。
 	RestartRunner(ctx context.Context, repo, machine string) error
 	// DrainMachine 注销注册并删机。
@@ -40,39 +40,14 @@ type Executor interface {
 	RerunFailedJobs(ctx context.Context, repo string, runID int64) error
 }
 
-// diagnoseTick 处理 diagnosing 状态的事故：一轮一次诊断推进。
-// Tick（daemon 每轮）在安静恢复检查之后调用。
-func (m *Manager) diagnoseTick(ctx context.Context, repo string) {
-	now := m.Now()
-	m.mu.Lock()
-	var toDiagnose []*Incident
-	for _, inc := range m.incidents {
-		if inc.Repo != repo || inc.State != StateDiagnosing {
-			continue
-		}
-		if m.DryRun || m.LLM == nil {
-			continue // shadow/未接线：停在 diagnosing，由安静恢复收尾
-		}
-		// G（外部 runner 假活）只告知：不诊断，直接 waiting-human
-		if inc.Type == "G" {
-			inc.State = StateWaitingHuman
-			m.mu.Unlock()
-			m.enterWaitingHuman(ctx, inc, "外部 runner 不归本编排器所辖，只告知不诊断；如需处理请人工介入", "")
-			m.mu.Lock()
-			continue
-		}
-		toDiagnose = append(toDiagnose, inc)
-	}
-	m.mu.Unlock()
-	for _, inc := range toDiagnose {
-		m.diagnoseRound(ctx, inc, now)
-	}
-}
-
 // diagnoseRound 推进一个事故的一轮诊断。
 func (m *Manager) diagnoseRound(ctx context.Context, inc *Incident, now time.Time) {
 	// 限额：每事故 / 每日（§3.10.4）
 	m.mu.Lock()
+	if inc.State != StateDiagnosing {
+		m.mu.Unlock()
+		return
+	}
 	if inc.LLMRounds >= m.Opt.MaxLLMPerIncident {
 		inc.State = StateWaitingHuman
 		m.mu.Unlock()
@@ -118,7 +93,11 @@ func (m *Manager) diagnoseRound(ctx context.Context, inc *Incident, now time.Tim
 		m.toWaitingHumanInvalid(ctx, inc, verdict, out, perr)
 		return
 	}
-	vc := m.validateContext(ctx, inc, ev)
+	vc := m.validateContext(inc, ev)
+	// 只有场景 D 的重跑请求需要查询历史失败作业日志。
+	if inc.Type == "D" && verdict.Action == "rerun_failed_jobs" && ev != nil {
+		vc.RerunnableRuns = ev.RerunnableRuns(ctx, inc.Repo)
+	}
 	v, downgrade := verdict.Validate(inc.Type, vc)
 	if downgrade != "" {
 		m.toWaitingHumanInvalid(ctx, inc, v, out, fmt.Errorf("%s", downgrade))
@@ -132,6 +111,10 @@ func (m *Manager) diagnoseRound(ctx context.Context, inc *Incident, now time.Tim
 	}
 	if v.NeedsHuman {
 		m.mu.Lock()
+		if inc.State != StateDiagnosing {
+			m.mu.Unlock()
+			return
+		}
 		inc.State = StateWaitingHuman
 		inc.PreviousRounds = append(inc.PreviousRounds, previousRound{Verdict: &v, ActionResult: "needs_human"})
 		m.mu.Unlock()
@@ -140,8 +123,20 @@ func (m *Manager) diagnoseRound(ctx context.Context, inc *Incident, now time.Tim
 	}
 
 	// acting：执行白名单动作 → verifying
+	// 证据采集和模型调用期间人工可能已经关闭 issue，此时丢弃晚到的结论。
+	m.mu.Lock()
+	if inc.State != StateDiagnosing || ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	inc.State = StateActing
+	m.mu.Unlock()
 	result := m.executeAction(ctx, inc, v)
 	m.mu.Lock()
+	if inc.State != StateActing {
+		m.mu.Unlock()
+		return
+	}
 	inc.PreviousRounds = append(inc.PreviousRounds, previousRound{Verdict: &v, ActionResult: result})
 	inc.State = StateVerifying
 	m.mu.Unlock()
@@ -151,15 +146,14 @@ func (m *Manager) diagnoseRound(ctx context.Context, inc *Incident, now time.Tim
 }
 
 // validateContext 组装校验依据（本仓可下手的机器 / profile.pools / 可重跑 run）。
-func (m *Manager) validateContext(ctx context.Context, inc *Incident, ev EvidenceSource) ValidateContext {
-	vc := ValidateContext{RerunnableRuns: map[int64]bool{}, ProfilePools: m.poolsOf(inc.Repo)}
+func (m *Manager) validateContext(inc *Incident, ev EvidenceSource) ValidateContext {
+	vc := ValidateContext{ProfilePools: m.poolsOf(inc.Repo)}
 	if ev == nil {
 		return vc
 	}
-	if obs, ok := ev.Obs(inc.Repo); ok {
+	if obs, ok := ev.Obs(inc.Repo); ok && obs.Complete {
 		vc.OwnedMachines = actionableMachines(obs, ev.RepoState(inc.Repo))
 	}
-	vc.RerunnableRuns = ev.RerunnableRuns(ctx, inc.Repo)
 	return vc
 }
 
@@ -225,6 +219,10 @@ func (m *Manager) executeAction(ctx context.Context, inc *Incident, v Verdict) s
 // toWaitingHuman 结论非法：needs_human + issue 注明并附原文（§3.10.5）。
 func (m *Manager) toWaitingHumanInvalid(ctx context.Context, inc *Incident, v Verdict, raw string, why error) {
 	m.mu.Lock()
+	if inc.State != StateDiagnosing {
+		m.mu.Unlock()
+		return
+	}
 	inc.State = StateWaitingHuman
 	inc.PreviousRounds = append(inc.PreviousRounds, previousRound{Verdict: nil, ActionResult: "invalid"})
 	m.mu.Unlock()

@@ -16,11 +16,12 @@ import (
 // ---------- 诊断轮的 fakes ----------
 
 type fakeLLM struct {
-	calls    int
-	systems  []string
-	users    []string
-	response string
-	err      error
+	beforeReturn func()
+	calls        int
+	systems      []string
+	users        []string
+	response     string
+	err          error
 }
 
 func (f *fakeLLM) Complete(ctx context.Context, system, user string) (string, error) {
@@ -30,17 +31,20 @@ func (f *fakeLLM) Complete(ctx context.Context, system, user string) (string, er
 	if f.err != nil {
 		return "", f.err
 	}
+	if f.beforeReturn != nil {
+		f.beforeReturn()
+	}
 	return f.response, nil
 }
 
 type fakeEvidence struct {
-	obs      observe.Obs
-	hasObs   bool
-	state    decide.RepoState
-	diags    map[string]string
-	logs     map[int64]string
-	reruns   map[int64]bool
-	diagRepo map[string]string
+	obs          observe.Obs
+	hasObs       bool
+	state        decide.RepoState
+	diags        map[string]string
+	logs         map[int64]string
+	reruns       map[int64]bool
+	rerunQueries int
 }
 
 func (f *fakeEvidence) Obs(repo string) (observe.Obs, bool) { return f.obs, f.hasObs }
@@ -57,6 +61,7 @@ func (f *fakeEvidence) JobLogTail(ctx context.Context, repo string, jobID int64)
 	return f.logs[jobID]
 }
 func (f *fakeEvidence) RerunnableRuns(ctx context.Context, repo string) map[int64]bool {
+	f.rerunQueries++
 	return f.reruns
 }
 
@@ -325,5 +330,176 @@ func TestLLMUsagePersist(t *testing.T) {
 	m.RestoreLLM(day, 19)
 	if d, c := m.LLMUsage(); d != day || c != 19 {
 		t.Fatalf("LLMUsage：%v %v", d, c)
+	}
+}
+
+func TestHumanClosureWinsOverLateAnalysis(t *testing.T) {
+	llm := &fakeLLM{response: `{"root_cause":"hung","confidence":0.9,"evidence":["idle"],"action":"restart_runner","action_args":{"machine":"ci-nms-team2-ci-sgp1-01"},"needs_human":false}`}
+	m, _, exec, _ := newDiagMgr(t, llm, &fakeEvidence{obs: obsWithMachine(), hasObs: true})
+	llm.beforeReturn = func() { m.HumanResolved("o/r", 1) }
+	if err := m.Handle(t.Context(), "o/r", actA("ci-nms-team2-ci-sgp1-01", "假活")); err != nil {
+		t.Fatal(err)
+	}
+	m.Tick(t.Context(), "o/r")
+	if len(exec.restarts) != 0 || m.Snapshot()[0].State != StateResolved {
+		t.Errorf("人工关闭后仍执行或重开: restarts=%v state=%s", exec.restarts, m.Snapshot()[0].State)
+	}
+}
+
+func TestQuietRequiresRecoveryEvidence(t *testing.T) {
+	for _, typ := range []string{"B", "I", "H"} {
+		ev := &fakeEvidence{obs: obsWithMachine(), hasObs: true}
+		switch typ {
+		case "B":
+			ev.state.Breaker.State = "open"
+		case "I":
+			ev.state.CreateFailStreak = 3
+		case "H":
+			ev.obs.Complete = false
+		}
+		m, _, _, _ := newDiagMgr(t, &fakeLLM{}, ev)
+		m.LLM = nil
+		if err := m.Handle(t.Context(), "o/r", decide.Action{IncidentType: typ}); err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			m.Tick(t.Context(), "o/r")
+		}
+		if m.Snapshot()[0].State == StateResolved {
+			t.Errorf("%s 判据仍在，不得自动关闭", typ)
+		}
+		ev.state = decide.RepoState{Breaker: decide.Breaker{State: "closed"}}
+		ev.obs.Complete = true
+		for range 5 {
+			m.Tick(t.Context(), "o/r")
+		}
+		if m.Snapshot()[0].State != StateResolved {
+			t.Errorf("%s 恢复后应允许安静关闭", typ)
+		}
+	}
+}
+
+func TestVerificationUsesNewEvidenceAndStopsAtLimit(t *testing.T) {
+	const repo = "o/r"
+	model := &fakeLLM{response: `{"root_cause":"still queued","confidence":0.9,"action":"none"}`}
+	ev := &fakeEvidence{obs: obsWithMachine(), hasObs: true}
+	m, issues, _, _ := newDiagMgr(t, model, ev)
+	m.Opt.MaxLLMPerIncident = 2
+	a := actA("mc", "同一判据")
+	fire := func() {
+		t.Helper()
+		if err := m.Handle(t.Context(), repo, a); err != nil {
+			t.Fatal(err)
+		}
+		m.Tick(t.Context(), repo)
+	}
+	fire()
+	if s := m.Snapshot()[0]; s.QuietRounds != 0 || s.State != StateVerifying {
+		t.Errorf("发生轮不能算安静: %+v", s)
+	}
+	ev.obs.Complete = false
+	fire()
+	if model.calls != 1 {
+		t.Fatal("观察失败不应重复执行")
+	}
+	ev.obs = obsWithMachine()
+	ev.obs.Now = t0.Add(time.Minute)
+	ev.obs.Jobs[0].ID = 98976
+	fire()
+	if ev.rerunQueries != 0 {
+		t.Errorf("无需重跑任务时不应枚举失败日志: %d", ev.rerunQueries)
+	}
+	if model.calls != 2 || !strings.Contains(model.users[1], "98976") || !strings.Contains(model.users[1], "still queued") {
+		t.Fatalf("须用最新观察并附上次结论: calls=%d", model.calls)
+	}
+	fire()
+	fire()
+	if model.calls != 2 || len(issues.created) != 1 || len(issues.addedLbl[1]) != 1 || m.Snapshot()[0].State != StateWaitingHuman {
+		t.Fatalf("耗尽后只转一次人工: %+v", m.Snapshot())
+	}
+}
+
+func TestVerifyOneShotAndQuietRecovery(t *testing.T) {
+	for _, typ := range []string{"B", "I"} {
+		t.Run(typ, func(t *testing.T) {
+			model := &fakeLLM{response: `{"root_cause":"unavailable","confidence":1,"action":"none"}`}
+			ev := &fakeEvidence{obs: obsWithMachine(), hasObs: true}
+			if typ == "B" {
+				ev.state.Breaker.State = "open"
+			} else {
+				ev.state.CreateFailStreak = 3
+			}
+			m, issues, _, _ := newDiagMgr(t, model, ev)
+			if err := m.Handle(t.Context(), "o/r", decide.Action{IncidentType: typ}); err != nil {
+				t.Fatal(err)
+			}
+			m.Tick(t.Context(), "o/r")
+			ev.obs.Now = t0.Add(time.Minute)
+			m.Tick(t.Context(), "o/r")
+			if model.calls != 2 {
+				t.Fatalf("持续故障应重新诊断: %d", model.calls)
+			}
+			ev.state = decide.RepoState{}
+			m.Tick(t.Context(), "o/r")
+			if len(issues.closed) != 0 {
+				t.Fatal("不足两轮")
+			}
+			m.Tick(t.Context(), "o/r")
+			if len(issues.closed) != 1 || model.calls != 2 {
+				t.Fatalf("恢复时不应重试: %+v", m.Snapshot())
+			}
+		})
+	}
+}
+
+func TestReplayedActingDoesNotRepeatAction(t *testing.T) {
+	model := &fakeLLM{response: `{"root_cause":"unknown","confidence":1,"action":"none"}`}
+	m, issues, _, _ := newDiagMgr(t, model, &fakeEvidence{obs: obsWithMachine(), hasObs: true})
+	m.Restore([]Incident{{Repo: "o/r", Type: "A", Subject: "mc", IssueRepo: "o/r", IssueNumber: 8, State: StateActing}})
+	for range 3 {
+		m.Tick(t.Context(), "o/r")
+	}
+	if m.Snapshot()[0].State != StateWaitingHuman || len(issues.addedLbl[8]) != 1 || model.calls != 0 {
+		t.Fatal("中断时的操作结果未知，重启后应由人确认")
+	}
+}
+
+func TestOrphanRequiresHumanAndDoesNotTouchRepo(t *testing.T) {
+	model := &fakeLLM{}
+	m, issues, exec, _ := newDiagMgr(t, model, &fakeEvidence{})
+	m.Opt.OrphanIssueRepo = "owner/alerts"
+	ms := []machine.Machine{{Pool: "pool", ID: "88", Name: "orphan"}}
+	for range 3 {
+		m.ReportOrphans(t.Context(), ms, true)
+	}
+	if len(issues.created) != 1 || issues.created[0].repo != "owner/alerts" || len(issues.addedLbl[1]) != 1 || m.Snapshot()[0].State != StateWaitingHuman {
+		t.Fatalf("孤儿应人工确认且只开一次单: %+v", issues)
+	}
+	m.HumanResolved("owner/alerts", 1)
+	snap := m.Snapshot()
+	m.Restore(snap)
+	m.ReportOrphans(t.Context(), nil, false)
+	m.ReportOrphans(t.Context(), ms, true)
+	if len(issues.reopened) != 0 || len(exec.cleared) > 0 || model.calls != 0 {
+		t.Fatal("人工确认的孤儿不应反复告警、调用模型或解除业务仓熔断")
+	}
+	m.ReportOrphans(t.Context(), nil, true)
+	m.ReportOrphans(t.Context(), ms, true)
+	if len(issues.reopened) != 1 || len(issues.created) != 1 {
+		t.Fatal("确认消失后再次出现应在 24h 内复用 issue")
+	}
+}
+
+func TestLocalOrphanAlertCanEnableIssueLater(t *testing.T) {
+	m, issues, _, _ := newDiagMgr(t, &fakeLLM{}, &fakeEvidence{})
+	ms := []machine.Machine{{Pool: "p", ID: "3", Name: "n"}}
+	m.ReportOrphans(t.Context(), ms, true)
+	if len(issues.created) != 0 || len(m.Snapshot()) != 1 {
+		t.Fatal("未指定仓库只允许本地告警")
+	}
+	m.Opt.OrphanIssueRepo = "owner/alerts"
+	m.ReportOrphans(t.Context(), ms, true)
+	if len(issues.created) != 1 {
+		t.Fatal("启用告警目标后不能被已有本地告警吞掉")
 	}
 }

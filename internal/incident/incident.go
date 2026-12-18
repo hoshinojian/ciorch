@@ -20,6 +20,7 @@ import (
 
 	"github.com/hoshinojian/ciorch/internal/decide"
 	"github.com/hoshinojian/ciorch/internal/githubapp"
+	"github.com/hoshinojian/ciorch/internal/state"
 )
 
 // 状态机（§3.10.1）。diagnosing 之后的 acting/verifying 由诊断 PR 接上。
@@ -71,13 +72,20 @@ type Incident struct {
 	Repo, Type, Subject string
 	State               string // 上述状态常量
 	IssueNumber         int64  // 复用的 issue（0=未开）
+	OrphanPresent       bool   `json:"orphan_present,omitempty"`
 	IssueRepo           string // issue 所在仓（issue_repo 改投）
 	FirstSeen           time.Time
 	LastSeen            time.Time
 	ResolvedAt          time.Time
 	QuietRounds         int             // Tick 累计的连续未复发轮数
-	LLMRounds           int             // 已用诊断轮次（限额每事故 3）
+	LLMRounds           int             // 已用诊断轮次
 	PreviousRounds      []previousRound // 历轮结论与动作结果（下一轮证据的一部分）
+
+	// 仅本进程使用。报告轮不算恢复轮，重启后须重新观察。
+	reported    bool
+	opening     bool
+	closing     bool
+	interrupted bool
 }
 
 // Entry 是时间线一条（observe | action | result）。
@@ -100,6 +108,7 @@ type IssuesAPI interface {
 // Options 是 Manager 的配置。
 type Options struct {
 	MaintainerLogin   string
+	OrphanIssueRepo   string
 	IssueRepoOf       func(repo string) string // 空 = 在本仓开（§3.3 issue_repo）
 	MaxLLMPerIncident int                      // 默认 3（§3.10.4）
 	MaxLLMPerDay      int                      // 默认 20
@@ -162,52 +171,76 @@ func (m *Manager) Handle(ctx context.Context, repo string, a decide.Action) erro
 	if a.IncidentType == "" {
 		return fmt.Errorf("事故动作缺场景类型：%+v", a)
 	}
+	orphan := a.IncidentType == "J"
+	if orphan {
+		repo = orphanScope
+	}
 	key := Key{Repo: repo, Type: a.IncidentType, Subject: a.IncidentKey}
 	now := m.Now()
+	issueRepo := repo
+	if orphan {
+		issueRepo = m.Opt.OrphanIssueRepo
+	} else if m.Opt.IssueRepoOf != nil {
+		if r := m.Opt.IssueRepoOf(repo); r != "" {
+			issueRepo = r
+		}
+	}
 	m.mu.Lock()
 	m.note(repo, "observe", fmt.Sprintf("事故 %s/%s：%s", a.IncidentType, a.IncidentKey, a.Reason))
 	inc := m.incidents[key]
-	if inc != nil && inc.State != StateResolved {
+	if orphan && inc != nil && inc.State == StateResolved && inc.OrphanPresent {
+		m.mu.Unlock()
+		return nil // 同一台机器被人确认后，必须先确认消失才能再次告警
+	}
+	localOnly := orphan && inc != nil && inc.State == StateWaitingHuman && inc.IssueNumber == 0 && issueRepo != "" && !m.DryRun
+	if inc != nil && !localOnly && inc.State != StateResolved && (inc.State != StateDetected || inc.opening) {
+		if orphan {
+			inc.OrphanPresent = true
+		}
+		inc.reported = true
 		inc.LastSeen = now
 		inc.QuietRounds = 0
 		m.mu.Unlock()
 		return nil // 活跃事故去重：连续每轮重发只算一次
 	}
-	reuse := inc != nil && now.Sub(inc.ResolvedAt) <= reuseWindow
-	if inc == nil {
-		inc = &Incident{Repo: repo, Type: a.IncidentType, Subject: a.IncidentKey, FirstSeen: now}
-		m.incidents[key] = inc
+	// 每次新事故使用独立记录。旧诊断结果不能改写复发后的状态。
+	previous := inc
+	reuse := previous != nil && previous.IssueNumber != 0 && previous.IssueRepo == issueRepo && (previous.State == StateDetected || now.Sub(previous.ResolvedAt) <= reuseWindow)
+	inc = &Incident{Repo: repo, Type: a.IncidentType, Subject: a.IncidentKey, FirstSeen: now, LastSeen: now, State: StateDetected, reported: true, opening: true, IssueRepo: issueRepo, OrphanPresent: orphan}
+	if reuse {
+		inc.IssueNumber = previous.IssueNumber
 	}
-	inc.LastSeen, inc.QuietRounds, inc.LLMRounds = now, 0, 0
-	inc.State = StateDetected
+	m.incidents[key] = inc
 	m.mu.Unlock()
+	// 同键并发调用只允许一次在途开单。失败后保留 detected，下一次报告可重试。
+	defer func() {
+		m.mu.Lock()
+		inc.opening = false
+		m.mu.Unlock()
+	}()
 
-	if m.DryRun {
-		m.Log.Printf("[incident][%s] dry-run %s/%s（不开 issue）：%s", repo, a.IncidentType, a.IncidentKey, a.Reason)
+	if m.DryRun || (orphan && issueRepo == "") {
+		m.Log.Printf("[incident][%s] 本地记录 %s/%s（不开 issue）：%s", repo, a.IncidentType, a.IncidentKey, a.Reason)
 		m.appendJSONL(now, repo, a.IncidentType, a.IncidentKey, "detected", a.Reason)
 		m.mu.Lock()
-		inc.State = StateDiagnosing // shadow 下也推进状态（Tick 可恢复），只是无副作用
+		if orphan {
+			inc.State = StateWaitingHuman
+		} else {
+			inc.State = StateDiagnosing
+		}
 		m.mu.Unlock()
 		return nil
 	}
 
-	issueRepo := repo
-	if m.Opt.IssueRepoOf != nil {
-		if r := m.Opt.IssueRepoOf(repo); r != "" {
-			issueRepo = r
-		}
-	}
-	inc.IssueRepo = issueRepo
 	title := fmt.Sprintf("[ciorch] %s：%s（%s）", ScenarioName(a.IncidentType), a.IncidentKey, repo)
 	labels := []string{"ciorch", "ciorch:" + strings.ToLower(a.IncidentType)}
 
 	if reuse {
 		// 同键 24h 内再次出现：复用 issue（reopen + 追加评论），不开新的
 		if err := m.Issues.ReopenIssue(ctx, issueRepo, inc.IssueNumber); err != nil {
-			m.Log.Printf("[incident][%s] 重开 issue #%d 失败: %v", repo, inc.IssueNumber, err)
+			return fmt.Errorf("重开 issue #%d: %w", inc.IssueNumber, err)
 		}
-		m.comment(ctx, inc, fmt.Sprintf("同键事故 %.0f 小时内再次出现，复用本 issue。\n\n%s",
-			m.Now().Sub(inc.ResolvedAt).Hours(), a.Reason))
+		m.comment(ctx, inc, "同键事故在 24 小时内再次出现，复用本 issue。\n\n"+a.Reason)
 	} else {
 		if err := m.Issues.EnsureLabels(ctx, issueRepo, labels); err != nil {
 			m.Log.Printf("[incident][%s] 补建标签失败: %v", repo, err)
@@ -216,51 +249,146 @@ func (m *Manager) Handle(ctx context.Context, repo string, a decide.Action) erro
 		if err != nil {
 			return fmt.Errorf("开 issue: %w", err)
 		}
+		m.mu.Lock()
 		inc.IssueNumber = is.Number
+		m.mu.Unlock()
 	}
 	m.appendJSONL(now, repo, a.IncidentType, a.IncidentKey, "opened", a.Reason)
 	m.mu.Lock()
-	inc.State = StateDiagnosing
+	notifyHuman := orphan && inc.State == StateDetected
+	if notifyHuman {
+		inc.State = StateWaitingHuman
+	} else if inc.State == StateDetected {
+		inc.State = StateDiagnosing
+	}
 	m.mu.Unlock()
+	if notifyHuman {
+		m.enterWaitingHuman(ctx, inc, "这台机器没有已配置仓库的归属标签。", "请核对所属仓库和计费状态。编排器不会自动回收这台机器。")
+	}
 	m.Log.Printf("[incident][%s] %s 已开 issue #%d（%s）", repo, title, inc.IssueNumber, issueRepo)
 	return nil
 }
 
-// Tick 每轮调用（daemon）：先推进诊断轮（diagnosing → acting → verifying），
-// 再做安静恢复——连续 quietRoundsToResolve 轮未复发 → resolved（评论依据
-// 并关闭）。waiting-human 不自动恢复（§3.10.6：只有人工关闭 issue 才 resolved）。
-func (m *Manager) Tick(ctx context.Context, repo string) {
-	now := m.Now()
-	m.diagnoseTick(ctx, repo)
+// HasActive 判断仓库是否仍有未结事故，供守护进程选择轮询间隔。
+func (m *Manager) HasActive(repo string) bool {
 	m.mu.Lock()
-	var toResolve []*Incident
+	defer m.mu.Unlock()
 	for _, inc := range m.incidents {
-		if inc.Repo != repo || inc.State == StateResolved || inc.State == StateWaitingHuman {
+		if inc.Repo == repo && inc.State != StateResolved {
+			return true
+		}
+	}
+	return false
+}
+
+// Tick 由每仓的轮询协程在观察结束后调用。先判定是否仍有故障，再推进至多一轮诊断。
+// 模型调用、issue 操作与执行面均在锁外进行。
+func (m *Manager) Tick(ctx context.Context, repo string) {
+	if ctx.Err() != nil || !m.HasActive(repo) {
+		return
+	}
+	now := m.Now()
+	var st decide.RepoState
+	incomplete := false
+	if m.Evidence != nil {
+		obs, ok := m.Evidence.Obs(repo)
+		incomplete = !ok || !obs.Complete
+		st = m.Evidence.RepoState(repo)
+	}
+	var toResolve, toDiagnose, interrupted, external, retryOpen []*Incident
+	m.mu.Lock()
+	for _, inc := range m.incidents {
+		if inc.Repo != repo || inc.State == StateResolved || inc.State == StateWaitingHuman || inc.opening || inc.closing {
+			continue
+		}
+		if inc.interrupted {
+			inc.interrupted = false
+			inc.State = StateWaitingHuman
+			interrupted = append(interrupted, inc)
+			continue
+		}
+		if inc.State == StateActing {
+			continue
+		}
+		reported := inc.reported
+		inc.reported = false
+		// H 的判据正是观察失败。其余场景不能仅凭一次缺失的采样重试或关单。
+		if incomplete && inc.Type != "H" {
+			inc.QuietRounds = 0
+			continue
+		}
+		persistent := inc.Type == "B" && (st.Breaker.State == "open" || st.Breaker.State == "half-open") ||
+			inc.Type == "I" && ((inc.Subject == "" && st.CreateFailStreak >= 3) || (inc.Subject != "" && st.PendingCreate.Key == inc.Subject)) || inc.Type == "H" && incomplete
+		if reported || persistent {
+			inc.QuietRounds = 0
+			if inc.State == StateDetected {
+				if !reported {
+					retryOpen = append(retryOpen, inc)
+				}
+				continue
+			}
+			if m.DryRun {
+				continue
+			}
+			if inc.Type == "G" {
+				inc.State = StateWaitingHuman
+				external = append(external, inc)
+				continue
+			}
+			if m.LLM != nil {
+				inc.State = StateDiagnosing
+				toDiagnose = append(toDiagnose, inc)
+			}
 			continue
 		}
 		inc.QuietRounds++
 		if inc.QuietRounds >= quietRoundsToResolve {
-			inc.State = StateResolved
-			inc.ResolvedAt = now
+			inc.closing = true
 			toResolve = append(toResolve, inc)
 		}
 	}
 	m.mu.Unlock()
+	for _, inc := range retryOpen {
+		if err := m.Handle(ctx, repo, decide.Action{IncidentType: inc.Type, IncidentKey: inc.Subject, Reason: "故障仍在，重试开单"}); err != nil {
+			m.Log.Printf("[incident][%s] 重试开单失败: %v", repo, err)
+		}
+	}
+	for _, inc := range interrupted {
+		m.enterWaitingHuman(ctx, inc, "守护进程重启时动作尚未确认，请核对执行结果。", "")
+	}
+	for _, inc := range external {
+		m.enterWaitingHuman(ctx, inc, "外部 runner 不归本编排器管理，请人工确认。", "")
+	}
+	for _, inc := range toDiagnose {
+		if ctx.Err() != nil {
+			break
+		}
+		m.diagnoseRound(ctx, inc, now)
+	}
 	for _, inc := range toResolve {
 		basis := fmt.Sprintf("判据连续 %d 轮未再出现（场景 %s/%s）", quietRoundsToResolve, inc.Type, inc.Subject)
-		if m.DryRun {
-			m.Log.Printf("[incident][%s] dry-run 已恢复：%s", repo, basis)
-			m.appendJSONL(now, repo, inc.Type, inc.Subject, "resolved", basis)
+		// 关单期间快照仍为活动状态。失败时保留安静轮数，下轮重新判断后再试。
+		var closeErr error
+		if !m.DryRun && inc.IssueNumber != 0 {
+			closeErr = m.Issues.CloseIssue(ctx, inc.IssueRepo, inc.IssueNumber)
+		}
+		m.mu.Lock()
+		inc.closing = false
+		if closeErr != nil && inc.State != StateResolved {
+			m.mu.Unlock()
+			m.Log.Printf("[incident][%s] 关 issue #%d 失败: %v", repo, inc.IssueNumber, closeErr)
 			continue
 		}
-		m.comment(ctx, inc, "已恢复："+basis)
-		if inc.IssueNumber != 0 {
-			if err := m.Issues.CloseIssue(ctx, inc.IssueRepo, inc.IssueNumber); err != nil {
-				m.Log.Printf("[incident][%s] 关 issue #%d 失败: %v", repo, inc.IssueNumber, err)
-			}
+		inc.State = StateResolved
+		inc.ResolvedAt = now
+		m.mu.Unlock()
+		if m.DryRun {
+			m.Log.Printf("[incident][%s] dry-run 已恢复：%s", repo, basis)
+		} else if inc.IssueNumber != 0 {
+			m.comment(ctx, inc, "已恢复："+basis)
+			m.Log.Printf("[incident][%s] 事故 %s/%s 已恢复并关闭 issue #%d", repo, inc.Type, inc.Subject, inc.IssueNumber)
 		}
 		m.appendJSONL(now, repo, inc.Type, inc.Subject, "resolved", basis)
-		m.Log.Printf("[incident][%s] 事故 %s/%s 已恢复并关闭 issue #%d", repo, inc.Type, inc.Subject, inc.IssueNumber)
 	}
 }
 
@@ -319,6 +447,13 @@ func (m *Manager) HumanResolved(repo string, issueNumber int64) {
 		m.Log.Printf("[incident][%s] issue #%d 无对应事故（已清理或他因关闭）", repo, issueNumber)
 		return
 	}
+	if hit.closing {
+		// 关闭请求还在途时，webhook 可能先于 HTTP 响应返回。
+		hit.State = StateResolved
+		hit.ResolvedAt = now
+		m.mu.Unlock()
+		return
+	}
 	if hit.State == StateResolved {
 		m.mu.Unlock()
 		// 自动恢复（或此前的人工关闭）已处理过；编排器自己关 issue 引发的
@@ -329,11 +464,11 @@ func (m *Manager) HumanResolved(repo string, issueNumber int64) {
 	hit.State = StateResolved
 	hit.ResolvedAt = now
 	m.mu.Unlock()
-	if m.Exec != nil {
-		m.Exec.HumanCleared(hit.Repo) // 清托管仓（issue 可能开在改投仓）
+	if hit.Type != "J" && m.Exec != nil {
+		m.Exec.HumanCleared(hit.Repo, hit.Type, hit.Subject) // 清托管仓（issue 可能开在改投仓）
 	}
 	m.appendJSONL(now, hit.Repo, hit.Type, hit.Subject, "human", fmt.Sprintf("人工关闭 issue #%d（issue 仓 %s）", issueNumber, repo))
-	m.Log.Printf("[incident][%s] 人工关闭 issue #%d（%s）→ 事故 %s/%s resolved，已清熔断/退避/pause", hit.Repo, issueNumber, repo, hit.Type, hit.Subject)
+	m.Log.Printf("[incident][%s] 人工关闭 issue #%d（%s）→ 事故 %s/%s resolved", hit.Repo, issueNumber, repo, hit.Type, hit.Subject)
 }
 
 // Note 向时间线追加一条（daemon 每轮摘要、engine 动作结果由装配层喂入）。
@@ -366,6 +501,8 @@ func (m *Manager) Restore(incs []Incident) {
 	defer m.mu.Unlock()
 	for i := range incs {
 		inc := incs[i]
+		inc.reported, inc.opening, inc.closing = false, false, false
+		inc.interrupted = inc.State == StateActing
 		m.incidents[Key{inc.Repo, inc.Type, inc.Subject}] = &inc
 	}
 }
@@ -399,7 +536,15 @@ func (m *Manager) issueBody(inc *Incident, reason string) string {
 	}
 	b.WriteString("\n## 固定逻辑已做的处置\n\n（见时间线 action/result 条目；补救计数：" +
 		fmt.Sprintf("场景 %s 近 24h 固定逻辑补救 %d 次）\n", inc.Type, m.remedyCount(Key{inc.Repo, inc.Type, inc.Subject})))
-	b.WriteString("\n## 下一步\n\n正在调用大模型诊断（结论将追加为评论）。\n")
+	b.WriteString("\n## 下一步\n\n")
+	switch {
+	case inc.Type == "G" || inc.Type == "J":
+		b.WriteString("等待维护者人工确认。\n")
+	case m.LLM == nil:
+		b.WriteString("未配置模型诊断，将继续观察故障是否恢复。\n")
+	default:
+		b.WriteString("正在调用大模型诊断（结论将追加为评论）。\n")
+	}
 	return b.String()
 }
 
@@ -418,19 +563,10 @@ func (m *Manager) appendJSONL(t time.Time, repo, typ, subject, event, detail str
 	}{t, repo, typ, subject, event, detail}
 	line, err := json.Marshal(rec)
 	if err != nil {
+		m.Log.Printf("[incident] 编码 jsonl 失败: %v", err)
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(m.jsonlPath), 0o755); err != nil {
-		m.Log.Printf("[incident] jsonl 目录失败: %v", err)
-		return
-	}
-	f, err := os.OpenFile(m.jsonlPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		m.Log.Printf("[incident] 打开 jsonl 失败: %v", err)
-		return
-	}
-	defer f.Close()
-	if _, err := f.Write(append(line, '\n')); err != nil {
+	if err := state.AppendLine(m.jsonlPath, string(line)); err != nil {
 		m.Log.Printf("[incident] 写 jsonl 失败: %v", err)
 	}
 }
