@@ -14,7 +14,7 @@ func TestFakePassesContract(t *testing.T) {
 // Fake 的 Pool 标记：建出的机器带自己的池名。
 func TestFakeStampsPool(t *testing.T) {
 	f := NewFake("my-pool")
-	m, err := f.Create(nil, machine.CreateRequest{Name: "ci-x-01", Tags: []string{"ciorch"}})
+	m, err := f.Create(t.Context(), machine.CreateRequest{Name: "ci-x-01", Tags: []string{"ciorch"}})
 	if err != nil {
 		t.Fatal(err)
 	}

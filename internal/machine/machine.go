@@ -21,6 +21,11 @@ type Machine struct {
 	Addr       string    // 编排器 ssh 可达的地址（提供商决定私网还是公网）；可空
 	HourlyCost float64   // USD/小时；自有机器为 0
 	Tags       []string  // 归属标记（公共标记 + 仓标记）
+
+	// 共享账号的多个池可能列出同一批机器。Scope 是提供商给出的不透明 ID 命名空间，
+	// 未实现的提供商默认每池独立。OutsidePool 标示公共清单中不符合当前池条件的机器。
+	Scope       string `json:"-"`
+	OutsidePool bool   `json:"-"`
 }
 
 // CreateRequest 是建机请求。名字由 ciorch 先定好（= runner 名，cloud-init
