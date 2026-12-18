@@ -6,9 +6,11 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/hoshinojian/ciorch/internal/budget"
 	"github.com/hoshinojian/ciorch/internal/config"
 	"github.com/hoshinojian/ciorch/internal/decide"
 	"github.com/hoshinojian/ciorch/internal/machine"
@@ -29,8 +31,8 @@ func (e *Engine) HumanCleared(repo, kind, subject string) {
 	decide.BreakerReset(&st)
 	st.CreateFailStreak = 0
 	st.CreateBackoffUntil = time.Time{}
+	st.PausedUntil = time.Time{}
 	e.States[repo] = st
-	delete(e.pausedUntil, repo)
 	delete(e.poolOverride, repo)
 }
 
@@ -40,36 +42,57 @@ func (e *Engine) RestartRunner(ctx context.Context, repo, machineName string) er
 	if addr == "" {
 		return fmt.Errorf("机器 %s 无地址（无观察快照或 IP 未分配）", machineName)
 	}
-	if _, err := e.SSH.Act(ctx, addr, "restart-runner"); err != nil {
-		return err
-	}
-	return nil
+	return e.sshAct(ctx, addr, "restart-runner")
 }
 
 // DrainMachine 注销该机器的全部注册并删机（按机器 Pool 路由）。
 func (e *Engine) DrainMachine(ctx context.Context, repo, machineName string) error {
 	obs := e.lastObsOf(repo)
-	var target *machine.Machine
-	for i, m := range obs.Machines {
-		if m.Name == machineName {
-			target = &obs.Machines[i]
-			break
+	target, err := observedTarget(obs, machineName)
+	if err != nil {
+		return err
+	}
+	return e.drainTarget(ctx, repo, obs, target)
+}
+
+func observedTarget(obs observe.Obs, name string) (machine.Machine, error) {
+	if !obs.Complete {
+		return machine.Machine{}, fmt.Errorf("观察不完整，保留机器 %s", name)
+	}
+	var target machine.Machine
+	for _, m := range obs.Machines {
+		if m.Name != name {
+			continue
 		}
+		if target.ID != "" || m.ID == "" {
+			return machine.Machine{}, fmt.Errorf("机器 %s 身份不明确", name)
+		}
+		target = m
 	}
-	if target == nil {
-		return fmt.Errorf("机器 %s 不在观察快照里", machineName)
+	if target.ID == "" {
+		return machine.Machine{}, fmt.Errorf("机器 %s 不在观察快照里", name)
 	}
-	e.removeRunnerByName(ctx, config.RepoEntry{Repo: repo}, machineName)
+	return target, nil
+}
+
+func (e *Engine) drainTarget(ctx context.Context, repo string, obs observe.Obs, target machine.Machine) error {
+	machineName := target.Name
 	pool := e.Providers[target.Pool]
 	if pool == nil {
 		return fmt.Errorf("机器 %s 的池 %s 未装配", machineName, target.Pool)
+	}
+	if err := e.verifyDeleteTarget(ctx, e.repoEntry(repo), target); err != nil {
+		return err
+	}
+	if err := e.unregister(ctx, repo, obs, machineName, 0); err != nil {
+		return err
 	}
 	if err := pool.Delete(ctx, target.ID); err != nil {
 		e.noteProviderError(repo, "delete", err)
 		return err
 	}
 	if e.Gate != nil {
-		e.Gate.RecordDeletion(obs.Now, target.HourlyCost, target.CreatedAt)
+		e.Gate.RecordDeletion(obs.Now, target)
 	}
 	return nil
 }
@@ -77,43 +100,52 @@ func (e *Engine) DrainMachine(ctx context.Context, repo, machineName string) err
 // ReplaceMachine 替换机器：先试建新机（配额/预算闸门）；无配额则先回收旧机
 // 再建（§3.10.5 降级路径）。
 func (e *Engine) ReplaceMachine(ctx context.Context, repo, machineName string) error {
-	entry := e.repoEntry(repo)
-	p := e.Cfg.ProfileOf(entry)
-	pool := e.poolFor(entry, p)
-	tryCreate := func() error {
-		if e.Gate != nil {
-			res, ok, reason := e.Gate.Reserve(ctx, pool.Name)
-			if !ok {
-				return fmt.Errorf("配额/预算：%s", reason)
-			}
-			created, err := e.create(ctx, entry, e.lastObsOf(repo), nil)
-			if err != nil {
-				e.Gate.Abort(res)
-				return err
-			}
-			e.Gate.Commit(res, created)
-			return nil
-		}
-		_, err := e.create(ctx, entry, e.lastObsOf(repo), nil)
+	obs := e.lastObsOf(repo)
+	target, err := observedTarget(obs, machineName)
+	if err != nil {
 		return err
 	}
-	if err := tryCreate(); err == nil {
-		return nil // 先建后拆成功
-	} else {
-		e.Log.Printf("[%s] 替换机无配额/失败，降级先回收旧机再建：%v", repo, err)
+	e.mu.Lock()
+	st := e.States[repo]
+	e.mu.Unlock()
+	if e.paused(repo) || st.Breaker.State == "open" || st.Breaker.State == "half-open" || e.now().Before(st.CreateBackoffUntil) {
+		return fmt.Errorf("仓 %s 已暂停、熔断或正在退避", repo)
 	}
-	// 降级：drain 旧机（释放配额）→ 再建
-	if err := e.DrainMachine(ctx, repo, machineName); err != nil {
-		return fmt.Errorf("降级回收旧机失败: %w", err)
+	entry := e.repoEntry(repo)
+	drained := false
+	var res *budget.Reservation
+	pool := e.poolFor(entry, e.Cfg.ProfileOf(entry))
+	if e.Gate != nil {
+		res, err = e.Gate.ReserveReplacement(ctx, pool.Name, target)
+		// 只有明确的台数上限才可先回收。列表失败、预算不足或建机失败时保留旧机。
+		if errors.Is(err, budget.ErrCapacity) && target.Pool == pool.Name {
+			if err := e.drainTarget(ctx, repo, obs, target); err != nil {
+				return fmt.Errorf("降级回收旧机失败: %w", err)
+			}
+			drained = true
+			res, err = e.Gate.Reserve(ctx, pool.Name)
+		}
+		if err != nil {
+			return err
+		}
 	}
-	return tryCreate()
+	created, err := e.createReserved(ctx, entry, obs, nil, pool, res)
+	if err != nil || drained {
+		return err
+	}
+	if err := e.drainTarget(ctx, repo, obs, target); err != nil {
+		return fmt.Errorf("已建 %s，旧机 %s 未回收: %w", created, target.Name, err)
+	}
+	return nil
 }
 
 // PauseRepo 该仓停止建机 d 分钟（已有机器照常跑完与回收；只拦 ActCreate）。
 func (e *Engine) PauseRepo(repo string, d time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.pausedUntil[repo] = e.now().Add(d)
+	st := e.States[repo]
+	st.PausedUntil = e.now().Add(d)
+	e.States[repo] = st
 }
 
 // ClearBreaker 清该仓建机熔断（CLI reset / 事故动作共用）。
@@ -163,8 +195,7 @@ func (e *Engine) poolFor(r config.RepoEntry, p config.Profile) observe.Pool {
 func (e *Engine) paused(repo string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	until, ok := e.pausedUntil[repo]
-	return ok && e.now().Before(until)
+	return e.States[repo].PendingCreate.Name != "" || e.now().Before(e.States[repo].PausedUntil)
 }
 
 // LastObsOf 返回该仓最近一轮观察快照（事故动作/证据用；无则零值）。

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"sync"
@@ -171,7 +172,7 @@ func TestDrainMachineAsAction(t *testing.T) {
 	_ = poolOf
 	e := New(testCfg(t), &fakeGH{}, providers, nil, &fakeSSH{}, fakeRenderer{}, log.New(io.Discard, "", 0))
 	e.Gate = gate
-	e.noteObs("hoshinojian/nms", observe.Obs{Now: tnow, Machines: []machine.Machine{mkMachine("d1", name, time.Hour)}})
+	e.noteObs("hoshinojian/nms", observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{mkMachine("d1", name, time.Hour)}})
 	if err := e.DrainMachine(context.Background(), "hoshinojian/nms", name); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +202,7 @@ func TestReplaceMachineQuotaFallback(t *testing.T) {
 	_ = poolOf
 	e := New(testCfg(t), &fakeGH{}, providers, poolOf, &fakeSSH{}, fakeRenderer{}, log.New(io.Discard, "", 0))
 	e.Gate = gate
-	e.noteObs("hoshinojian/nms", observe.Obs{Now: tnow, Machines: []machine.Machine{mkMachine("9", name, time.Hour)}})
+	e.noteObs("hoshinojian/nms", observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{mkMachine("9", name, time.Hour)}})
 	if err := e.ReplaceMachine(context.Background(), "hoshinojian/nms", name); err != nil {
 		t.Fatal(err)
 	}
@@ -245,5 +246,30 @@ func TestRerunAction(t *testing.T) {
 	}
 	if len(gh.reruns) != 1 || gh.reruns[0] != 4242 {
 		t.Fatalf("rerun：%v", gh.reruns)
+	}
+}
+
+func TestPauseSurvivesRestart(t *testing.T) {
+	e := New(testCfg(t), nil, nil, nil, nil, nil, nil)
+	now := tnow
+	e.Now = func() time.Time { return now }
+	const repo = "o/r"
+	e.PauseRepo(repo, 10*time.Minute)
+	data, err := json.Marshal(e.StatesSnapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := New(e.Cfg, nil, nil, nil, nil, nil, nil)
+	restored.Now = e.Now
+	if err := json.Unmarshal(data, &restored.States); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(9 * time.Minute)
+	if !restored.paused(repo) || restored.paused("o/other") {
+		t.Fatal("重启后应保留原仓的暂停时限")
+	}
+	now = now.Add(time.Minute)
+	if restored.paused(repo) {
+		t.Fatal("暂停不能因重启而被延长")
 	}
 }

@@ -64,6 +64,7 @@ type fakeGH struct {
 	removeErr   map[int64]error
 	removed     []int64
 	listRunners []githubapp.Runner
+	listErr     error
 	reruns      []int64
 }
 
@@ -83,7 +84,7 @@ func (f *fakeGH) RemoveRunner(ctx context.Context, repo string, id int64) error 
 	return nil
 }
 func (f *fakeGH) ListRunners(ctx context.Context, repo string) ([]githubapp.Runner, error) {
-	return f.listRunners, nil
+	return f.listRunners, f.listErr
 }
 func (f *fakeGH) RerunFailedJobs(ctx context.Context, repo string, runID int64) error {
 	f.reruns = append(f.reruns, runID)
@@ -251,7 +252,7 @@ func TestCreateRequestAndFailureBackoff(t *testing.T) {
 	if string(req.UserData) != "#cloud-config\n" || len(req.UserData) == 0 {
 		t.Fatalf("cloud-init 应原样传入：%q", req.UserData)
 	}
-	if got := strings.Join(req.Tags, ","); !strings.Contains(got, "ciorch") || !strings.Contains(got, nmsRepo().Tag()) {
+	if got := strings.Join(req.Tags, ","); !strings.Contains(got, "ciorch") || !strings.Contains(got, nmsRepo().Tag()) || !strings.Contains(got, "ciorch-req-") {
 		t.Fatalf("建机 tags 应含公共与仓 tag：%v", req.Tags)
 	}
 }
@@ -280,7 +281,9 @@ func TestOrphansReportedNeverDeleted(t *testing.T) {
 	pool.Seed(machine.Machine{Pool: "go-heavy", ID: "2", Name: "ci-nms-team2-ci-sgp1-01", Tags: []string{"ciorch", repoTag}}) // 正常
 	pool.Seed(machine.Machine{Pool: "go-heavy", ID: "3", Name: "ciorch-host-1", Tags: []string{"ciorch-host"}})               // 编排器自身（公共标记列表不出）
 	e := New(testCfg(t), &fakeGH{}, map[string]machine.Provider{"go-heavy": pool}, nil, &fakeSSH{}, fakeRenderer{}, log.New(io.Discard, "", 0))
-	orphans, err := e.ScanOrphans(context.Background())
+	pool.Seed(machine.Machine{Pool: "go-heavy", ID: "4", Name: "host", Tags: []string{"ciorch", "ciorch-host"}})
+	inventory, err := e.ScanInventory(context.Background())
+	orphans := inventory.Orphans
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -586,7 +589,8 @@ func TestTwoPoolsRouteToProviders(t *testing.T) {
 
 	// 孤儿扫描覆盖所有池
 	poolLight.Seed(machine.Machine{Pool: "go-light", ID: "orphan-1", Name: "mystery-02", Tags: []string{"ciorch"}})
-	orphans, err := e.ScanOrphans(context.Background())
+	inventory, err := e.ScanInventory(context.Background())
+	orphans := inventory.Orphans
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,7 +623,9 @@ func TestCreateUserDataIsCloudinitRenderOutput(t *testing.T) {
 	// 真实 .pub 文件带尾换行（S1 冒烟 2026-11-21：未 trim 时 Render 拒绝含
 	// 换行的公钥，建机全败）。
 	keyFile := filepath.Join(t.TempDir(), "key.pub")
-	os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest key\n"), 0o600)
+	if err := os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg.SSHPublicKeyFiles = []string{keyFile}
 
 	o := observe.Obs{Now: tnow, Complete: true, JobsOK: true, RunnersOK: true, MachinesOK: true}
@@ -682,7 +688,9 @@ func TestCreateFailureRecordedAsProviderError(t *testing.T) {
 	cfg.MachineAgent = config.MachineAgentCfg{Version: "v0.1.3", SHA256: strings.Repeat("a", 64)}
 	// 公钥含引号 → Render 校验拒绝（真实失败形态）
 	keyFile := filepath.Join(t.TempDir(), "key.pub")
-	os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest 'key'\n"), 0o600)
+	if err := os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest 'key'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg.SSHPublicKeyFiles = []string{keyFile}
 
 	o := observe.Obs{Now: tnow, Complete: true, JobsOK: true, RunnersOK: true, MachinesOK: true}
@@ -706,7 +714,9 @@ func TestSameRoundCreatesGetDistinctNames(t *testing.T) {
 	cfg := testCfg(t)
 	cfg.MachineAgent = config.MachineAgentCfg{Version: "v0.1.3", SHA256: strings.Repeat("a", 64)}
 	keyFile := filepath.Join(t.TempDir(), "key.pub")
-	os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest key\n"), 0o600)
+	if err := os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg.SSHPublicKeyFiles = []string{keyFile}
 
 	o := observe.Obs{Now: tnow, Complete: true, JobsOK: true, RunnersOK: true, MachinesOK: true}
@@ -739,9 +749,13 @@ func TestSameRoundCreatesGetDistinctNames(t *testing.T) {
 func TestPublicKeysFileLinesTrimmed(t *testing.T) {
 	dir := t.TempDir()
 	one := filepath.Join(dir, "one.pub")
-	os.WriteFile(one, []byte("ssh-ed25519 AAAAone one\n"), 0o600)
+	if err := os.WriteFile(one, []byte("ssh-ed25519 AAAAone one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	multi := filepath.Join(dir, "multi.pub")
-	os.WriteFile(multi, []byte("ssh-ed25519 AAAAtwo two\n\nssh-ed25519 AAAAthree three\n"), 0o600)
+	if err := os.WriteFile(multi, []byte("ssh-ed25519 AAAAtwo two\n\nssh-ed25519 AAAAthree three\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	e := &Engine{Cfg: &config.Config{SSHPublicKeyFiles: []string{one, multi, filepath.Join(dir, "missing.pub")}},
 		Log: log.New(io.Discard, "", 0)}
@@ -759,7 +773,9 @@ func TestDryRunZeroWritesWithRealRenderer(t *testing.T) {
 	// 真实 .pub 文件带尾换行（S1 冒烟 2026-11-21：未 trim 时 Render 拒绝含
 	// 换行的公钥，建机全败）。
 	keyFile := filepath.Join(t.TempDir(), "key.pub")
-	os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest key\n"), 0o600)
+	if err := os.WriteFile(keyFile, []byte("ssh-ed25519 AAAAtest key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg.SSHPublicKeyFiles = []string{keyFile}
 
 	o := observe.Obs{Now: tnow, Complete: true, JobsOK: true, RunnersOK: true, MachinesOK: true}
@@ -776,5 +792,252 @@ func TestDryRunZeroWritesWithRealRenderer(t *testing.T) {
 	}
 	if len(pool.Created) != 0 {
 		t.Fatalf("dry-run 必须零建机：%v", pool.Created)
+	}
+}
+
+func TestDrainRequiresAllRegistrations(t *testing.T) {
+	name := "ci-nms-team2-ci-sgp1-01"
+	for _, mode := range []string{"busy", "remove", "list", "job"} {
+		for _, incident := range []bool{true, false} {
+			o := observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{mkMachine("x", name, 9*time.Hour)}}
+			o.Runners = []observe.Runner{{ID: 3, Name: name, Status: "online"}}
+			gh := &fakeGH{listRunners: []githubapp.Runner{{ID: 1, Name: name + "-a"}, {ID: 2, Name: name + "-b", Busy: mode == "busy"}}}
+			switch mode {
+			case "remove":
+				gh.removeErr = map[int64]error{2: fmt.Errorf("422")}
+			case "list":
+				gh.listErr = fmt.Errorf("503")
+			case "job":
+				o.Jobs = []observe.Job{{Status: "in_progress", RunnerName: name + "-b"}}
+			}
+			pool := newFakePool()
+			e := newEngine(t, gh, pool, &fakeObs{o})
+			if incident {
+				e.noteObs(nmsRepo().Repo, o)
+				if err := e.DrainMachine(t.Context(), nmsRepo().Repo, name); err == nil {
+					t.Errorf("%s: 应拒绝回收", mode)
+				}
+			} else {
+				if _, _, err := e.Reconcile(t.Context(), nmsRepo(), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(pool.Deleted) > 0 || mode != "remove" && len(gh.removed) > 0 {
+				t.Errorf("%s incident=%v: deleted=%v removed=%v", mode, incident, pool.Deleted, gh.removed)
+			}
+		}
+	}
+}
+
+func TestReplaceMachineFailureKeepsOld(t *testing.T) {
+	name := "ci-nms-team2-ci-sgp1-01"
+	for _, mode := range []string{"list", "create", "budget", "paused", "missing", "stale", "incomplete", "ambiguous"} {
+		pool := newFakePool()
+		m := mkMachine("x", name, time.Hour)
+		pool.Seed(m)
+		e := newEngine(t, &fakeGH{}, pool, nil)
+		e.Gate = budget.NewGate(&budget.Budget{MaxMachines: 2, DailyBudgetUSD: 5}, e.Providers, map[string]int{m.Pool: 2}, nil)
+		e.Gate.Now = func() time.Time { return tnow }
+		e.noteObs(nmsRepo().Repo, observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{m}})
+		target := name
+		switch mode {
+		case "list":
+			pool.FailNextList()
+		case "create":
+			pool.CreateErr = fmt.Errorf("503")
+		case "budget":
+			e.Gate.B.DailyBudgetUSD = 0.1
+		case "paused":
+			e.PauseRepo(nmsRepo().Repo, time.Hour)
+		case "missing":
+			target = "missing"
+		case "incomplete":
+			e.noteObs(nmsRepo().Repo, observe.Obs{Now: tnow, Machines: []machine.Machine{m}})
+		case "ambiguous":
+			pool.Seed(mkMachine("duplicate", name, time.Hour))
+		case "stale":
+			e.Gate.PoolCaps[m.Pool] = 1
+			m.ID = "gone"
+			e.noteObs(nmsRepo().Repo, observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{m}})
+		}
+		if err := e.ReplaceMachine(t.Context(), nmsRepo().Repo, target); err == nil || len(pool.Deleted) > 0 || len(pool.Created) > 0 {
+			t.Errorf("%s: err=%v events=%v", mode, err, pool.Events)
+		}
+	}
+}
+
+func TestCreateTuningAndSuccessReset(t *testing.T) {
+	for _, gated := range []bool{false, true} {
+		o := observe.Obs{Now: tnow, Complete: true, Jobs: []observe.Job{{Status: "queued", CreatedAt: tnow}}}
+		pool := newFakePool()
+		pool.CreateErr = fmt.Errorf("503")
+		e := newEngine(t, &fakeGH{}, pool, &fakeObs{o})
+		e.Cfg.Global.Tuning = map[string]string{"create_backoff_max": "20s"}
+		e.Now = func() time.Time { return o.Now }
+		if gated {
+			e.Gate = budget.NewGate(&budget.Budget{MaxMachines: 2, DailyBudgetUSD: 5}, e.Providers, map[string]int{"go-heavy": 2}, map[string]float64{"go-heavy": 0.1})
+		}
+		repo := nmsRepo()
+		if _, _, err := e.Reconcile(t.Context(), repo, false); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.States[repo.Repo]; st.CreateFailStreak != 1 || !st.CreateBackoffUntil.Equal(tnow.Add(20*time.Second)) {
+			t.Errorf("gated=%v backoff=%v", gated, st.CreateBackoffUntil)
+		}
+		o.Now = tnow.Add(time.Minute * 2)
+		e.SetCollector(&fakeObs{o})
+		pool.CreateErr = nil
+		if _, _, err := e.Reconcile(t.Context(), repo, false); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.States[repo.Repo]; len(pool.Created) != 1 || st.CreateFailStreak != 0 || !st.CreateBackoffUntil.IsZero() {
+			t.Errorf("gated=%v 成功后应清零: %+v", gated, st)
+		}
+	}
+}
+
+func TestRunnerSupplyWithRealPoolPattern(t *testing.T) {
+	name := "ci-nms-team2-ci-sgp1-01"
+	o := observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{mkMachine("1", name, time.Minute)}}
+	pool := newFakePool()
+	e := newEngine(t, &fakeGH{}, pool, &fakeObs{o})
+	profile := e.Cfg.Profiles["go-heavy"]
+	profile.RunnersPerDroplet = 2
+	e.Cfg.Profiles["go-heavy"] = profile
+	if _, stats, err := e.Reconcile(t.Context(), nmsRepo(), true); err != nil || stats.P != 2 {
+		t.Fatalf("默认冷启期双实例应计两份在途: %+v %v", stats, err)
+	}
+	o.Runners = []observe.Runner{{Name: name + "-a", Status: "online"}, {Name: name + "-b", Status: "online"}}
+	o.Machines[0].CreatedAt = tnow.Add(-10 * time.Minute)
+	e.SetCollector(&fakeObs{o})
+	if acts, stats, err := e.Reconcile(t.Context(), nmsRepo(), true); err != nil || len(acts) != 0 || stats.P != 0 || stats.I != 2 {
+		t.Fatalf("双实例注册不应判冷启失败: %+v %+v %v", acts, stats, err)
+	}
+	o.Jobs = []observe.Job{{ID: 1, Status: "in_progress", RunnerName: name + "-a"}, {ID: 2, Status: "queued", CreatedAt: tnow}}
+	e.SetCollector(&fakeObs{o})
+	if acts, stats, err := e.Reconcile(t.Context(), nmsRepo(), true); err != nil || stats.I != 1 || len(acts) != 0 {
+		t.Fatalf("双实例只有未接单的 -b 空闲: %+v %+v %v", acts, stats, err)
+	}
+
+}
+
+func TestSnapshotIsolatesNestedState(t *testing.T) {
+	e := newEngine(t, &fakeGH{}, newFakePool(), nil)
+	st := decide.RepoState{RecordedRuns: map[int64]time.Time{1: tnow}, RecentProviderErrors: []decide.ProviderError{{Err: "original"}}}
+	e.States["repo"] = st
+	copy := e.StatesSnapshot()["repo"]
+	delete(copy.RecordedRuns, 1)
+	copy.RecentProviderErrors[0].Err = "changed"
+	if len(st.RecordedRuns) != 1 || st.RecentProviderErrors[0].Err != "original" {
+		t.Fatal("读取快照污染了决策状态")
+	}
+}
+
+type deadlineSSH struct{ timeout time.Duration }
+
+func (s *deadlineSSH) Act(ctx context.Context, ip, action string) ([]byte, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		s.timeout = time.Until(deadline)
+	}
+	return nil, nil
+}
+
+func TestSSHActionHasDeadline(t *testing.T) {
+	e := newEngine(t, &fakeGH{}, newFakePool(), nil)
+	ssh := &deadlineSSH{}
+	e.SSH = ssh
+	e.noteObs("repo", observe.Obs{Machines: []machine.Machine{mkMachine("1", "name", time.Minute)}})
+	if err := e.RestartRunner(t.Context(), "repo", "name"); err != nil || ssh.timeout <= 0 || ssh.timeout > time.Minute {
+		t.Fatalf("SSH 操作超时 %v: %v", ssh.timeout, err)
+	}
+}
+
+func TestReplaceMachineWithCapacity(t *testing.T) {
+	for _, mode := range []string{"success", "busy", "inflight"} {
+		t.Run(mode, func(t *testing.T) {
+			name := "ci-nms-team2-ci-sgp1-01"
+			m := mkMachine("old", name, time.Hour)
+			pool := newFakePool()
+			pool.Seed(m)
+			gh := &fakeGH{listRunners: []githubapp.Runner{{ID: 7, Name: name, Busy: mode == "busy"}}}
+			e := newEngine(t, gh, pool, nil)
+			e.Gate = budget.NewGate(&budget.Budget{MaxMachines: 4, DailyBudgetUSD: 5}, e.Providers, map[string]int{m.Pool: 4}, nil)
+			e.Gate.Now = func() time.Time { return tnow }
+			e.noteObs(nmsRepo().Repo, observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{m}})
+			next := "ci-nms-team2-ci-sgp1-02"
+			if mode == "inflight" {
+				// 观察之后，同仓已有一台对云端可见，另一台尚在途。
+				pool.Seed(mkMachine("live", next, time.Minute))
+				r, err := e.Gate.Reserve(t.Context(), m.Pool)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.Gate.Commit(r, "ci-nms-team2-ci-sgp1-03")
+				next = "ci-nms-team2-ci-sgp1-04"
+			}
+			err := e.ReplaceMachine(t.Context(), nmsRepo().Repo, name)
+			if mode == "busy" {
+				if err == nil || len(pool.Deleted) != 0 || len(gh.removed) != 0 {
+					t.Fatalf("忙碌旧机应保留并报告未完成: %v %v", err, pool.Events)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(pool.Events, []string{"create:" + next, "delete:old"}) || !reflect.DeepEqual(gh.removed, []int64{7}) {
+				t.Fatalf("应先建再注销回收旧机: err=%v events=%v removed=%v", err, pool.Events, gh.removed)
+			}
+		})
+	}
+}
+
+func TestOrphanScanPreservesSuccessfulPools(t *testing.T) {
+	p := newFakePool()
+	p.Seed(machine.Machine{ID: "x", Name: "unknown", Tags: []string{"ciorch"}})
+	fail := machinetest.NewFake("a-failed")
+	fail.FailNextList()
+	e := newEngine(t, &fakeGH{}, p, nil)
+	e.Providers["a-failed"] = fail
+	inventory, err := e.ScanInventory(t.Context())
+	got := inventory.Orphans
+	if err == nil || len(got) != 1 || got[0].ID != "x" {
+		t.Errorf("部分失败须同时返回错误与可确认的孤儿: %+v %v", got, err)
+	}
+}
+
+// 模拟计划到执行之间的任务派发和机器变化。
+func TestForceDeleteRefreshesEvidence(t *testing.T) {
+	const name = "ci-nms-team2-ci-sgp1-01"
+	for _, mode := range []string{"offline", "in-progress", "recovered", "incomplete", "changed-id", "changed-pool", "stuck", "new-job"} {
+		t.Run(mode, func(t *testing.T) {
+			old := observe.Obs{Now: tnow, Complete: true, Machines: []machine.Machine{mkMachine("d1", name, 2*time.Hour)}}
+			a := decide.Action{Kind: decide.ActForceDelete, Scenario: "C", DropletID: "d1", DropletName: name, RunnerID: 1}
+			fresh := old
+			fresh.Machines = append([]machine.Machine(nil), old.Machines...)
+			switch mode {
+			case "in-progress":
+				fresh.Jobs = []observe.Job{{ID: 1, Status: "in_progress", RunnerName: name, StartedAt: tnow}}
+			case "recovered":
+				fresh.Runners = []observe.Runner{{ID: 1, Name: name, Status: "online"}}
+			case "incomplete":
+				fresh.Complete = false
+			case "changed-id":
+				fresh.Machines[0].ID = "d2"
+			case "changed-pool":
+				fresh.Machines[0].Pool = "other"
+			case "stuck", "new-job":
+				a.Scenario = "D"
+				fresh.Runners = []observe.Runner{{ID: 1, Name: name, Status: "online", Busy: true}}
+				fresh.Jobs = []observe.Job{{ID: 1, RunnerName: name, Status: "in_progress", StartedAt: tnow.Add(-91 * time.Minute)}}
+				if mode == "new-job" {
+					fresh.Jobs[0].StartedAt = tnow
+				}
+			}
+			gh, pool := &fakeGH{}, newFakePool()
+			e := newEngine(t, gh, pool, &fakeObs{fresh})
+			e.execute(t.Context(), nmsRepo(), old, []decide.Action{a}, decide.Params{}, 0)
+			want := mode == "offline" || mode == "stuck"
+			if (len(pool.Deleted) > 0) != want || (len(gh.removed) > 0) != want {
+				t.Fatalf("应删机=%v，实际删除 %v，注销 %v", want, pool.Deleted, gh.removed)
+			}
+		})
 	}
 }

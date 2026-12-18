@@ -8,12 +8,13 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -99,7 +100,6 @@ type Engine struct {
 
 	mu           sync.Mutex
 	lastObs      map[string]observe.Obs       // 仓 → 最近一轮观察（事故动作/证据用）
-	pausedUntil  map[string]time.Time         // pause_repo 动作（只拦建机）
 	poolOverride map[string]poolOverrideEntry // switch_pool 动作（临时改池）
 }
 
@@ -112,7 +112,6 @@ func New(cfg *config.Config, gh GHFace, providers map[string]machine.Provider, p
 		Cfg: cfg, GH: gh, Providers: providers, PoolOf: poolOf, SSH: ssh, Renderer: r, Log: lg,
 		States:       map[string]decide.RepoState{},
 		lastObs:      map[string]observe.Obs{},
-		pausedUntil:  map[string]time.Time{},
 		poolOverride: map[string]poolOverrideEntry{},
 	}
 }
@@ -122,16 +121,27 @@ type Observer interface {
 	Collect(ctx context.Context, r config.RepoEntry, p config.Profile) (observe.Obs, error)
 }
 
+// SetGate 在启动前装配预算闸门。仓状态恢复后，未确认的请求自动计入全局预算。
+func (e *Engine) SetGate(g *budget.Gate) {
+	e.Gate = g
+	g.Unconfirmed = func() []machine.PendingCreate {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		var holds []machine.PendingCreate
+		for _, st := range e.States {
+			if h := st.PendingCreate; h.Name != "" {
+				holds = append(holds, h)
+			}
+		}
+		return holds
+	}
+}
+
 // SetCollector 注入观察器。
 func (e *Engine) SetCollector(c Observer) { e.Collector = c }
 
 // RoundStats 是一轮的量化摘要（§3.9 摘要行与 daemon 轮询切换的数据源）。
-type RoundStats struct {
-	Q, N     int
-	QAge     time.Duration
-	I, P     int
-	Complete bool
-}
+type RoundStats = decide.RoundStats
 
 // Reconcile 对一个仓走一轮：observe → decide → 执行。
 // dryRun = 只观察决策写日志不执行。建机配额/预算经 Gate 互斥判定（复审修正 8）。
@@ -160,13 +170,10 @@ func (e *Engine) Reconcile(ctx context.Context, repo config.RepoEntry, dryRun bo
 		return nil, RoundStats{}, fmt.Errorf("仓 %s: %w", repo.Repo, err)
 	}
 	e.mu.Lock()
-	state := e.States[repo.Repo]
-	e.mu.Unlock()
-	acts, st := decide.Decide(params, state, obs)
-	e.mu.Lock()
+	acts, st, stats := decide.DecideWithStats(params, e.States[repo.Repo], obs)
 	e.States[repo.Repo] = st
 	e.mu.Unlock()
-	stats := e.stats(repo, obs, params)
+
 	if dryRun {
 		for _, a := range acts {
 			e.Log.Printf("[%s] dry-run %s: %s", repo.Repo, a.Kind, a.Reason)
@@ -177,52 +184,15 @@ func (e *Engine) Reconcile(ctx context.Context, repo config.RepoEntry, dryRun bo
 		}
 		return acts, stats, nil
 	}
-	e.execute(ctx, repo, obs, acts)
+	e.execute(ctx, repo, obs, acts, params, stats.QAge)
 	return acts, stats, nil
 }
 
-// stats 从观察与状态算 Q/QAge/I/P/N（§3.6.2 口径；冷启窗口与 decide 同源，
-// 此前写死 8 分钟会随参数覆盖漂移）。
-func (e *Engine) stats(repo config.RepoEntry, obs observe.Obs, params decide.Params) RoundStats {
-	p := e.Cfg.ProfileOf(repo)
-	st := RoundStats{N: len(obs.Machines), Complete: obs.Complete}
-	re := regexp.MustCompile(e.poolFor(repo, p).Provider.Namer().Pattern(repo.NamePrefix()))
-	for _, j := range obs.Jobs {
-		if j.Status == "queued" {
-			st.Q++
-			if a := obs.Now.Sub(j.CreatedAt); a > st.QAge {
-				st.QAge = a
-			}
-		}
-	}
-	machineNames := map[string]bool{}
-	for _, m := range obs.Machines {
-		machineNames[m.Name] = true
-	}
+// RepoSnapshot 只复制所查仓的决策记忆，避免每仓每轮重复复制全局状态。
+func (e *Engine) RepoSnapshot(repo string) decide.RepoState {
 	e.mu.Lock()
-	state := e.States[repo.Repo]
-	e.mu.Unlock()
-	for _, r := range obs.Runners {
-		if r.Status == "online" && !r.Busy && re.MatchString(r.Name) {
-			st.I++
-		}
-	}
-	for name := range machineNames {
-		ms := state.Machines[name]
-		if ms.FirstOnlineAt.IsZero() && !ms.Bad && obs.Now.Sub(findMachine(obs, name).CreatedAt) <= params.ColdStartTimeout {
-			st.P += p.RunnersPerDroplet
-		}
-	}
-	return st
-}
-
-func findMachine(obs observe.Obs, name string) machine.Machine {
-	for _, m := range obs.Machines {
-		if m.Name == name {
-			return m
-		}
-	}
-	return machine.Machine{}
+	defer e.mu.Unlock()
+	return e.States[repo].Clone()
 }
 
 // StatesSnapshot 返回决策记忆的深拷贝（持久化/查询用，锁内拷贝——复审修正 7）。
@@ -231,12 +201,7 @@ func (e *Engine) StatesSnapshot() map[string]decide.RepoState {
 	defer e.mu.Unlock()
 	out := make(map[string]decide.RepoState, len(e.States))
 	for k, v := range e.States {
-		machines := make(map[string]decide.MachineState, len(v.Machines))
-		for mk, mv := range v.Machines {
-			machines[mk] = mv
-		}
-		v.Machines = machines
-		out[k] = v
+		out[k] = v.Clone()
 	}
 	return out
 }
@@ -244,74 +209,58 @@ func (e *Engine) StatesSnapshot() map[string]decide.RepoState {
 // execute 按序执行动作；动作隔离（§3.8）：失败记日志/回填，不中断。
 // createdInRound 累积本轮已建机名：取名基于本轮观察快照，同轮后续 create
 // 必须看到先前 create 的名字，否则同名（GitHub 拒绝重名注册 → 僵尸机）。
-func (e *Engine) execute(ctx context.Context, repo config.RepoEntry, obs observe.Obs, acts []decide.Action) {
+func (e *Engine) execute(ctx context.Context, repo config.RepoEntry, obs observe.Obs, acts []decide.Action, params decide.Params, queueAge time.Duration) {
+	createBlocked := false
 	var createdInRound []string
 	for _, a := range acts {
 		switch a.Kind {
 		case decide.ActCreate:
-			// pause_repo 动作（或人工）暂停建机：只拦建机，其余动作照常
-			if e.paused(repo.Repo) {
-				e.Log.Printf("[%s] 建机已暂停（pause_repo），跳过：%s", repo.Repo, a.Reason)
+			if createBlocked || e.paused(repo.Repo) {
 				continue
 			}
-			// 全局配额+预算占坑（复审修正 8：Reserve→建机→Commit/Abort，
-			// 判定与建机之间的间隙不会让两仓抢掉同一个名额）
+			pool := e.poolFor(repo, e.Cfg.ProfileOf(repo))
+			var res *budget.Reservation
 			if e.Gate != nil {
-				res, ok, reason := e.Gate.Reserve(ctx, e.poolFor(repo, e.Cfg.ProfileOf(repo)).Name)
-				if !ok {
-					qAge := queueAge(obs)
-					e.Log.Printf("[%s] 跳过建机（场景 F）：%s", repo.Repo, reason)
-					if qAge >= 15*time.Minute {
-						e.fireIncident(ctx, repo, decide.Action{Kind: decide.ActIncident, IncidentType: "F",
-							Reason: "配额/预算不足且排队超 15 分钟：" + reason})
-					}
-					continue
-				}
-				created, err := e.create(ctx, repo, obs, createdInRound)
+				var err error
+				res, err = e.Gate.Reserve(ctx, pool.Name)
 				if err != nil {
-					e.Gate.Abort(res)
-					e.Log.Printf("[%s] 建机失败: %v", repo.Repo, err)
-					e.mu.Lock()
-					st := e.States[repo.Repo]
-					e.mu.Unlock()
-					if inc, fire := decide.RecordCreateResult(decide.Params{}, &st, time.Now(), err); fire {
-						e.fireIncident(ctx, repo, inc)
+					createBlocked = true
+					e.Log.Printf("[%s] 跳过建机（场景 F）：%v", repo.Repo, err)
+					if queueAge >= 15*time.Minute {
+						e.fireIncident(ctx, repo, decide.Action{Kind: decide.ActIncident, IncidentType: "F", Reason: "配额/预算不足且排队超 15 分钟：" + err.Error()})
 					}
-					e.mu.Lock()
-					e.States[repo.Repo] = st
-					e.mu.Unlock()
 					continue
 				}
-				createdInRound = append(createdInRound, created)
-				e.Gate.Commit(res, created) // 占坑保留到列表可见/TTL
+			}
+			created, err := e.createReserved(ctx, repo, obs, createdInRound, pool, res)
+			if errors.Is(err, machine.ErrCreateUnknown) {
+				createBlocked = true
 				continue
 			}
-			if created, err := e.create(ctx, repo, obs, createdInRound); err != nil {
+			e.mu.Lock()
+			st := e.States[repo.Repo]
+			inc, fire := decide.RecordCreateResult(params, &st, e.now(), err)
+			e.States[repo.Repo] = st
+			e.mu.Unlock()
+			if err != nil {
+				createBlocked = true // 本轮后续建机也遵守退避，不影响其他类型动作。
 				e.Log.Printf("[%s] 建机失败: %v", repo.Repo, err)
-				e.mu.Lock()
-				st := e.States[repo.Repo]
-				e.mu.Unlock()
-				if inc, fire := decide.RecordCreateResult(decide.Params{}, &st, time.Now(), err); fire {
+				if fire {
 					e.fireIncident(ctx, repo, inc)
 				}
-				e.mu.Lock()
-				e.States[repo.Repo] = st
-				e.mu.Unlock()
-			} else {
-				createdInRound = append(createdInRound, created)
+				continue
 			}
+			createdInRound = append(createdInRound, created)
 		case decide.ActDrain:
-			// 先注销注册，成功后才删机（防 #7 竞态；注销失败本轮放弃删机——
-			// V1 未实测前保守）。RunnerID==0（注册已不在，机器命名空间内查无
-			// 注册）则跳过注销直接删机，否则会永远注销失败卡死删机。
-			if a.RunnerID != 0 {
-				if err := e.GH.RemoveRunner(ctx, repo.Repo, a.RunnerID); err != nil {
-					e.Log.Printf("[%s] Drain 注销失败，保留机器下轮重判: %v", repo.Repo, err)
-					continue
-				}
+			_, target := findMachineByID(obs, a.DropletID)
+			if err := e.verifyDeleteTarget(ctx, repo, target); err != nil {
+				e.Log.Printf("[%s] 取消回收: %v", repo.Repo, err)
+				continue
 			}
-			// rpd=2：顺带清 -a/-b 实例的注册（按名清理，尽力而为）
-			e.removeRunnerByName(ctx, repo, a.DropletName)
+			if err := e.unregister(ctx, repo.Repo, obs, a.DropletName, a.RunnerID); err != nil {
+				e.Log.Printf("[%s] Drain 注销失败，保留机器下轮重判: %v", repo.Repo, err)
+				continue
+			}
 			if err := e.deleteMachine(ctx, obs, a.DropletID); err != nil {
 				e.Log.Printf("[%s] Drain 删机失败: %v", repo.Repo, err)
 				e.noteProviderError(repo.Repo, "delete", err)
@@ -321,7 +270,18 @@ func (e *Engine) execute(ctx context.Context, repo config.RepoEntry, obs observe
 			e.noteRemedy(ctx, repo, a)
 			e.Log.Printf("[%s] 已回收 %s（%s）", repo.Repo, a.DropletName, a.Reason)
 		case decide.ActForceDelete:
-			// 强删：先删机器再清注册（job 已判死/注册从未成功）
+			pool, target := findMachineByID(obs, a.DropletID)
+			if err := e.verifyDeleteTarget(ctx, repo, target); err != nil {
+				e.Log.Printf("[%s] 取消强删: %v", repo.Repo, err)
+				continue
+			}
+			// 强删跳过注销的忙碌检查，执行前重新观察，防止计划后已恢复或接单。
+			fresh, err := e.Collector.Collect(ctx, repo, e.Cfg.ProfileOf(repo))
+			_, current := findMachineByID(fresh, a.DropletID)
+			if err != nil || !sameMachine(target, current) || !decide.ConfirmForceDelete(params, a, pool, fresh) {
+				e.Log.Printf("[%s] 强删复核未通过，保留机器 %s，等待下轮重判", repo.Repo, a.DropletName)
+				continue
+			}
 			if err := e.deleteMachine(ctx, obs, a.DropletID); err != nil {
 				e.Log.Printf("[%s] 强删失败: %v", repo.Repo, err)
 				e.noteProviderError(repo.Repo, "delete", err)
@@ -331,7 +291,9 @@ func (e *Engine) execute(ctx context.Context, repo config.RepoEntry, obs observe
 			if a.RunnerID != 0 {
 				_ = e.GH.RemoveRunner(ctx, repo.Repo, a.RunnerID)
 			} else if a.RunnerName != "" {
-				e.removeRunnerByName(ctx, repo, a.RunnerName)
+				if err := e.unregister(ctx, repo.Repo, observe.Obs{}, a.RunnerName, 0); err != nil {
+					e.Log.Printf("[%s] 强删后清理注册失败: %v", repo.Repo, err)
+				}
 			}
 			e.noteRemedy(ctx, repo, a)
 			e.Log.Printf("[%s] 已强删 %s（%s）", repo.Repo, a.DropletName, a.Reason)
@@ -345,8 +307,10 @@ func (e *Engine) execute(ctx context.Context, repo config.RepoEntry, obs observe
 				e.Log.Printf("[%s] SSHAct 跳过：%s 无地址（观察里查不到）", repo.Repo, a.DropletName)
 				continue
 			}
-			if _, err := e.SSH.Act(ctx, addr, a.SSHAct); err != nil {
+			if err := e.sshAct(ctx, addr, a.SSHAct); err != nil {
 				e.Log.Printf("[%s] SSHAct %s 失败: %v", repo.Repo, a.SSHAct, err)
+			} else {
+				e.noteRemedy(ctx, repo, a)
 			}
 		case decide.ActIncident:
 			e.fireIncident(ctx, repo, a)
@@ -354,10 +318,51 @@ func (e *Engine) execute(ctx context.Context, repo config.RepoEntry, obs observe
 	}
 }
 
+func sameMachine(target, current machine.Machine) bool {
+	return current.Pool == target.Pool && current.PhysicalID() == target.PhysicalID() &&
+		current.Name == target.Name && current.CreatedAt.Equal(target.CreatedAt) && !current.OutsidePool
+}
+
+// verifyDeleteTarget 在注销或强删前排除跨池冲突。同账号同规格的旧机可能被多个池
+// 同时认领，单仓观察无法发现。独立池和单池无需额外列机。
+func (e *Engine) verifyDeleteTarget(ctx context.Context, repo config.RepoEntry, target machine.Machine) error {
+	if target.ID == "" || target.Name == "" || target.OutsidePool || e.Providers[target.Pool] == nil {
+		return fmt.Errorf("无法确认机器 %s 的所属池", target.Name)
+	}
+	if len(e.Providers) == 1 || target.Scope == "" {
+		return nil
+	}
+	live, err := machine.ListInventory(ctx, e.Providers, PublicTag)
+	if err != nil {
+		return fmt.Errorf("复核机器 %s 的全局清单: %w", target.Name, err)
+	}
+	owner, err := observedTarget(observe.Obs{Complete: true, Machines: live}, target.Name)
+	if err != nil {
+		return err
+	}
+	if !sameMachine(target, owner) {
+		return fmt.Errorf("机器 %s 与全局清单中的实例不符", target.Name)
+	}
+	tag := repo.Tag()
+	found := false
+	for _, t := range owner.Tags {
+		if strings.HasPrefix(t, "ciorch-r-") {
+			if t != tag {
+				return fmt.Errorf("机器 %s 带有其他仓标记", target.Name)
+			}
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("机器 %s 缺少本仓标记", target.Name)
+	}
+	return nil
+}
+
 // deleteMachine 按机器的 Pool 路由到对应池删机。
 func (e *Engine) deleteMachine(ctx context.Context, obs observe.Obs, id string) error {
 	pool, m := findMachineByID(obs, id)
-	if pool == "" {
+	if pool == "" || e.Providers[pool] == nil {
 		return fmt.Errorf("机器 %s 不在本轮观察里，无法路由到池", id)
 	}
 	return e.Providers[pool].Delete(ctx, m.ID)
@@ -368,7 +373,7 @@ func (e *Engine) deleteMachine(ctx context.Context, obs observe.Obs, id string) 
 func (e *Engine) noteProviderError(repo, op string, err error) {
 	e.mu.Lock()
 	st := e.States[repo]
-	decide.RecordProviderError(&st, time.Now(), op, err)
+	decide.RecordProviderError(&st, e.now(), op, err)
 	e.States[repo] = st
 	e.mu.Unlock()
 }
@@ -386,21 +391,90 @@ func (e *Engine) noteRemedy(ctx context.Context, repo config.RepoEntry, a decide
 	e.OnRemedy(ctx, repo.Repo, a.Scenario, subject, a.Reason)
 }
 
-// removeRunnerByName 按名清理注册（ForceDelete 时 id 缺失的兜底；顺带清
-// rpd=2 的 -a/-b 实例）。
-func (e *Engine) removeRunnerByName(ctx context.Context, repo config.RepoEntry, name string) {
-	runners, err := e.GH.ListRunners(ctx, repo.Repo)
-	if err != nil {
-		e.Log.Printf("[%s] 按名清注册失败（列 runner）: %v", repo.Repo, err)
-		return
+// unregister 先核对所有实例再逐个注销。任一查询或注销失败，Drain 必须保留机器。
+// 观察中有在跑的 job 时，即使 GitHub 的 busy 尚未更新，也不动注册。
+func (e *Engine) unregister(ctx context.Context, repo string, obs observe.Obs, name string, knownID int64) error {
+	if name == "" {
+		return fmt.Errorf("缺机器名")
 	}
-	for _, r := range runners {
-		if r.Name == name || r.Name == name+"-a" || r.Name == name+"-b" {
-			if err := e.GH.RemoveRunner(ctx, repo.Repo, r.ID); err != nil {
-				e.Log.Printf("[%s] 清注册 %s 失败: %v", repo.Repo, r.Name, err)
-			}
+	matches := func(n string) bool { return n == name || n == name+"-a" || n == name+"-b" }
+	for _, j := range obs.Jobs {
+		if j.Status == "in_progress" && matches(j.RunnerName) {
+			return fmt.Errorf("%s 正在运行 job %d", j.RunnerName, j.ID)
 		}
 	}
+	for _, r := range obs.Runners {
+		if matches(r.Name) && r.Busy {
+			return fmt.Errorf("%s 忙碌", r.Name)
+		}
+	}
+	runners, err := e.GH.ListRunners(ctx, repo)
+	if err != nil {
+		return fmt.Errorf("列 runner: %w", err)
+	}
+	var ids []int64
+	if knownID != 0 {
+		ids = append(ids, knownID)
+	}
+	for _, r := range runners {
+		if !matches(r.Name) {
+			continue
+		}
+		if r.Busy {
+			return fmt.Errorf("%s 忙碌", r.Name)
+		}
+		if r.ID != knownID {
+			ids = append(ids, r.ID)
+		}
+	}
+	for _, id := range ids {
+		if err := e.GH.RemoveRunner(ctx, repo, id); err != nil {
+			return fmt.Errorf("注销 runner %d: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) sshAct(ctx context.Context, addr, action string) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	_, err := e.SSH.Act(ctx, addr, action)
+	return err
+}
+
+// createReserved 保证普通扩容与事故替换在建机完成后都结算本次预留。
+func (e *Engine) createReserved(ctx context.Context, repo config.RepoEntry, obs observe.Obs, extra []string, pool observe.Pool, res *budget.Reservation) (string, error) {
+	if res != nil {
+		extra = append(extra, res.ExistingNames...)
+	}
+	attempt := "ciorch-req-" + strings.ToLower(rand.Text())
+	since := e.now()
+	name, err := e.create(ctx, repo, obs, extra, pool.Provider, attempt)
+	if errors.Is(err, machine.ErrCreateUnknown) {
+		h := machine.PendingCreate{Pool: pool.Name, Name: name, Key: attempt, Since: since}
+		if res != nil {
+			h.HourlyCost = res.HourlyCost()
+		}
+		// 先把短期预留转入仓状态，再释放原预留，避免另一仓在空窗内抢到名额。
+		e.mu.Lock()
+		st := e.States[repo.Repo]
+		st.PendingCreate = h
+		e.States[repo.Repo] = st
+		e.mu.Unlock()
+		if res != nil {
+			e.Gate.Abort(res)
+		}
+		e.fireIncident(ctx, repo, decide.PendingCreateIncident(h))
+		return name, err
+	}
+	if res != nil {
+		if err != nil {
+			e.Gate.Abort(res)
+		} else {
+			e.Gate.Commit(res, name)
+		}
+	}
+	return name, err
 }
 
 func (e *Engine) fireIncident(ctx context.Context, repo config.RepoEntry, a decide.Action) {
@@ -415,14 +489,14 @@ func (e *Engine) fireIncident(ctx context.Context, repo config.RepoEntry, a deci
 // 取名基于本轮观察快照，不并入会与同轮先建的机同名（GitHub 拒绝重名注册）。
 // 返回机器名（Gate 占坑沉淀用）。任何失败（含渲染等建机前置错误）原文进
 // RecentProviderErrors（诊断材料 recent_vpsctl_errors，§3.10.3）。
-func (e *Engine) create(ctx context.Context, repo config.RepoEntry, obs observe.Obs, extra []string) (name string, err error) {
+func (e *Engine) create(ctx context.Context, repo config.RepoEntry, obs observe.Obs, extra []string, prov machine.Provider, attempt string) (name string, err error) {
 	defer func() {
 		if err != nil {
 			e.noteProviderError(repo.Repo, "create", err)
 		}
 	}()
 	p := e.Cfg.ProfileOf(repo)
-	prov := e.poolFor(repo, p).Provider
+
 	names := machineNames(obs.Machines)
 	names = append(names, extra...)
 	name = prov.Namer().Next(repo.NamePrefix(), names)
@@ -449,11 +523,11 @@ func (e *Engine) create(ctx context.Context, repo config.RepoEntry, obs observe.
 	}
 	m, err := prov.Create(ctxTO, machine.CreateRequest{
 		Name:     name,
-		Tags:     []string{PublicTag, repo.Tag()},
+		Tags:     []string{PublicTag, repo.Tag(), attempt},
 		UserData: ci,
 	})
 	if err != nil {
-		return "", err // user-data 留存由 Provider 负责（失败保留供诊断）
+		return name, err // user-data 留存由 Provider 负责（失败保留供诊断）
 	}
 	e.Log.Printf("[%s] 已建机 %s (id=%s, addr=%q)", repo.Repo, m.Name, m.ID, m.Addr)
 	return m.Name, nil
@@ -479,37 +553,25 @@ func (e *Engine) publicKeys() []string {
 	return keys
 }
 
-// ScanOrphans 场景 J：对每个池按公共标记列机，机器不带任何已配置仓标记
-// → 只告警**绝不删**（等人确认）。
-func (e *Engine) ScanOrphans(ctx context.Context) ([]machine.Machine, error) {
+// Inventory 是一次跨池查询的结果。Live 含孤儿，供估算所有在用机器的花费。
+type Inventory struct {
+	Live, Orphans []machine.Machine
+}
+
+// ScanInventory 按公共标签盘点。部分失败仍可报告确认的孤儿，但不能据此结算或判定消失。
+func (e *Engine) ScanInventory(ctx context.Context) (Inventory, error) {
 	repoTags := map[string]bool{}
 	for _, r := range e.Cfg.Repos {
 		repoTags[r.Tag()] = true
 	}
-	pools := make([]string, 0, len(e.Providers))
-	for name := range e.Providers {
-		pools = append(pools, name)
-	}
-	sort.Strings(pools)
-	seen := map[string]bool{}
-	var orphans []machine.Machine
-	for _, pool := range pools {
-		ms, err := e.Providers[pool].List(ctx, PublicTag)
-		if err != nil {
-			return nil, fmt.Errorf("池 %s 列机: %w", pool, err)
-		}
-		for _, m := range ms {
-			key := pool + "\x00" + m.ID
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if !hasAnyTag(m.Tags, repoTags) {
-				orphans = append(orphans, m)
-			}
+	live, err := machine.ListInventory(ctx, e.Providers, PublicTag)
+	inventory := Inventory{Live: live}
+	for _, m := range live {
+		if !hasAnyTag(m.Tags, repoTags) {
+			inventory.Orphans = append(inventory.Orphans, m)
 		}
 	}
-	return orphans, nil
+	return inventory, err
 }
 
 func hasAnyTag(tags []string, want map[string]bool) bool {
@@ -521,19 +583,6 @@ func hasAnyTag(tags []string, want map[string]bool) bool {
 	return false
 }
 
-// queueAge 取观察里最老 queued job 年龄（场景 F 升级判据）。
-func queueAge(obs observe.Obs) time.Duration {
-	var age time.Duration
-	for _, j := range obs.Jobs {
-		if j.Status == "queued" {
-			if a := obs.Now.Sub(j.CreatedAt); a > age {
-				age = a
-			}
-		}
-	}
-	return age
-}
-
 // recordDeletion 删机成功后入账当日花费（复审修正 8：budget.RecordDeletion
 // 此前无人调用，每日预算完全不生效）。
 func (e *Engine) recordDeletion(obs observe.Obs, machineID string) {
@@ -542,7 +591,7 @@ func (e *Engine) recordDeletion(obs observe.Obs, machineID string) {
 	}
 	for _, m := range obs.Machines {
 		if m.ID == machineID {
-			e.Gate.RecordDeletion(obs.Now, m.HourlyCost, m.CreatedAt)
+			e.Gate.RecordDeletion(obs.Now, m)
 			return
 		}
 	}

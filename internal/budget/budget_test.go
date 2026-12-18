@@ -2,6 +2,8 @@ package budget
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -141,35 +143,35 @@ func TestGateCommitHoldsUntilVisible(t *testing.T) {
 	g.Now = func() time.Time { return fakeNow }
 
 	// 占最后一个名额并建机成功
-	r1, ok, _ := g.Reserve(context.Background(), "team2-ci")
-	if !ok {
+	r1, err := g.Reserve(context.Background(), "team2-ci")
+	if err != nil {
 		t.Fatal("应有名额")
 	}
 	g.Commit(r1, "ci-nms-team2-ci-sgp1-01")
 
 	// 新机还没出现在列表：第二个 Reserve 应被拒（名额仍被占）
-	if _, ok2, _ := g.Reserve(context.Background(), "team2-ci"); ok2 {
+	if _, err2 := g.Reserve(context.Background(), "team2-ci"); err2 == nil {
 		t.Fatal("列表未见新机前名额应仍被占")
 	}
 	// 新机出现在列表 → 占坑释放（名额由 list 计）
 	cl.mu.Lock()
 	cl.seed(machine.Machine{Pool: "team2-ci", ID: "x", Name: "ci-nms-team2-ci-sgp1-01", HourlyCost: h141, Tags: []string{"ciorch"}})
 	cl.mu.Unlock()
-	if _, ok3, reason := g.Reserve(context.Background(), "team2-ci"); ok3 {
-		t.Fatalf("max=1 已被在册机器占用，应拒绝：%s", reason)
+	if _, err3 := g.Reserve(context.Background(), "team2-ci"); err3 == nil {
+		t.Fatalf("max=1 已被在册机器占用，应拒绝：%s", err3)
 	}
 	// TTL 兜底：占坑未命名且超时 → 释放
 	fakeNow = now.Add(3 * time.Minute)
 	cl2 := newGateCluster()
 	g2 := NewGate(&Budget{MaxMachines: 1, DailyBudgetUSD: 100}, map[string]machine.Provider{"team2-ci": cl2}, map[string]int{"team2-ci": 1}, map[string]float64{"team2-ci": h141})
 	g2.Now = func() time.Time { return now }
-	r3, ok4, _ := g2.Reserve(context.Background(), "team2-ci")
-	if !ok4 {
+	r3, err4 := g2.Reserve(context.Background(), "team2-ci")
+	if err4 != nil {
 		t.Fatal("应可占坑")
 	}
 	_ = r3
 	g2.Now = func() time.Time { return fakeNow } // 3 分钟后
-	if _, ok5, _ := g2.Reserve(context.Background(), "team2-ci"); !ok5 {
+	if _, err5 := g2.Reserve(context.Background(), "team2-ci"); err5 != nil {
 		t.Fatal("TTL 过期后占坑应释放")
 	}
 }
@@ -232,8 +234,8 @@ func TestPoolCapacityRejects(t *testing.T) {
 		map[string]machine.Provider{"pool-a": a},
 		map[string]int{"pool-a": 1}, map[string]float64{"pool-a": 0.1})
 	g.Now = func() time.Time { return now }
-	if _, ok, reason := g.Reserve(context.Background(), "pool-a"); ok {
-		t.Fatalf("池容量 1 已占用应拒绝：%s", reason)
+	if _, err := g.Reserve(context.Background(), "pool-a"); err == nil {
+		t.Fatalf("池容量 1 已占用应拒绝：%s", err)
 	}
 }
 
@@ -244,17 +246,17 @@ func TestEmptyPoolWithoutHintRejects(t *testing.T) {
 		map[string]machine.Provider{"pool-b": empty},
 		map[string]int{"pool-b": 2}, map[string]float64{}) // 无 hint
 	g.Now = func() time.Time { return now }
-	_, ok, reason := g.Reserve(context.Background(), "pool-b")
-	if ok {
+	_, err := g.Reserve(context.Background(), "pool-b")
+	if err == nil {
 		t.Fatal("空池且无 hint 应拒绝")
 	}
-	if !strings.Contains(reason, "不能当 0") {
-		t.Fatalf("拒绝理由应说明不当 0：%s", reason)
+	if !strings.Contains(err.Error(), "不能当 0") {
+		t.Fatalf("拒绝理由应说明不当 0：%s", err)
 	}
 	// 有 hint 则允许（预算够）
 	g.Hints["pool-b"] = 0.1
-	if _, ok, reason := g.Reserve(context.Background(), "pool-b"); !ok {
-		t.Fatalf("空池有 hint 应允许：%s", reason)
+	if _, err := g.Reserve(context.Background(), "pool-b"); err != nil {
+		t.Fatalf("空池有 hint 应允许：%s", err)
 	}
 }
 
@@ -268,7 +270,134 @@ func TestProjectionPriceNewestMachineOverHint(t *testing.T) {
 	b := &Budget{MaxMachines: 10, DailyBudgetUSD: 0.7}
 	g := NewGate(b, map[string]machine.Provider{"pool-a": p}, map[string]int{"pool-a": 5}, map[string]float64{"pool-a": 0.1})
 	g.Now = func() time.Time { return now }
-	if _, ok, _ := g.Reserve(context.Background(), "pool-a"); ok {
+	if _, err := g.Reserve(context.Background(), "pool-a"); err == nil {
 		t.Fatal("投影价应取池内最近一台机器的 HourlyCost（0.5），而非旧机器/hint 的 0.1")
+	}
+}
+
+func TestReservationAfterCompaction(t *testing.T) {
+	a, b := newGateCluster(), newGateCluster()
+	g := NewGate(&Budget{MaxMachines: 3, DailyBudgetUSD: 100}, map[string]machine.Provider{"a": a, "b": b}, map[string]int{"a": 1, "b": 1}, map[string]float64{"a": 1, "b": 1})
+	g.Now = func() time.Time { return now }
+	first, _ := g.Reserve(t.Context(), "a")
+	second, _ := g.Reserve(t.Context(), "b")
+	g.Abort(first)
+	third, err := g.Reserve(t.Context(), "a")
+	if err != nil {
+		t.Fatal("应能重新预留 a")
+	}
+	g.Abort(second)
+	if _, err := g.Reserve(t.Context(), "a"); err == nil {
+		t.Fatal("释放 b 不应释放 a 的新预留")
+	}
+	if _, err := g.Reserve(t.Context(), "b"); err != nil {
+		t.Fatal("b 的预留未释放")
+	}
+	g.Commit(third, "same")
+	b.seed(machine.Machine{Pool: "b", ID: "1", Name: "same", Tags: []string{"ciorch"}})
+	if _, err := g.Reserve(t.Context(), "a"); err == nil {
+		t.Fatal("其他池同名机器不能释放 a 的预留")
+	}
+}
+
+func TestPendingCostAndAbort(t *testing.T) {
+	g := NewGate(&Budget{MaxMachines: 3, DailyBudgetUSD: 1.5}, map[string]machine.Provider{"a": newGateCluster()}, map[string]int{"a": 3}, map[string]float64{"a": 1})
+	first, _ := g.Reserve(t.Context(), "a")
+	if _, err := g.Reserve(t.Context(), "a"); err == nil {
+		t.Fatal("两台在途机器投影费用超过预算")
+	}
+	g.Abort(first)
+	second, err := g.Reserve(t.Context(), "a")
+	if err != nil {
+		t.Fatal("释放后预算应恢复")
+	}
+	g.Commit(second, "new")
+	g.Abort(second)
+	if _, err := g.Reserve(t.Context(), "a"); err == nil {
+		t.Fatal("同一预留只能结算一次")
+	}
+}
+
+func TestDeletionClockSkew(t *testing.T) {
+	b := &Budget{}
+	b.RecordDeletion(now, 1, now.Add(time.Minute))
+	if b.SpentToday(now, nil) != 0 {
+		t.Fatal("时钟偏差不应产生负费用")
+	}
+}
+
+func TestRecordMachineDeletion(t *testing.T) {
+	g := NewGate(&Budget{}, nil, nil, nil)
+	m := machine.Machine{Pool: "a", ID: "42", CreatedAt: now.Add(-time.Hour), HourlyCost: 1}
+	g.RecordDeletion(now, m)
+	snap := g.B.Snapshot(now)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			g.RecordDeletion(now.Add(time.Minute), m)
+			if got := g.B.SpentToday(now.Add(time.Minute), []machine.Machine{m}); got != 1 {
+				t.Errorf("重复删除、滞后清单重复入账: %v", got)
+			}
+		})
+	}
+	wg.Wait()
+	other := m
+	other.Pool = "b"
+	g.RecordDeletion(now, other)
+	reused := m
+	reused.CreatedAt = now.Add(-30 * time.Minute)
+	g.RecordDeletion(now, reused)
+	if got := g.B.SpentToday(now, nil); got != 2.5 {
+		t.Fatalf("独立池、复用 ID 必须分别入账: %v", got)
+	}
+	g.B.Restore(now, snap)
+	g.RecordDeletion(now, m)
+	g.RecordDeletion(now, other)
+	if got := g.B.SpentToday(now, nil); got != 2 {
+		t.Fatalf("快照应独立，恢复后须保留去重: %v", got)
+	}
+	g.B.Restore(now, snap)
+	g.RecordDeletion(now, other)
+	if got := g.B.SpentToday(now, nil); got != 2 {
+		t.Fatalf("恢复不得修改传入快照: %v", got)
+	}
+	if got := g.B.SpentToday(now.Add(24*time.Hour), []machine.Machine{m}); got != 6 {
+		t.Fatalf("UTC 跨日须清空: %v", got)
+	}
+}
+
+func TestReserveRejectsReusedID(t *testing.T) {
+	p := machinetest.NewFake("a")
+	m := machine.Machine{ID: "42", Pool: "a", Name: "runner", CreatedAt: now, Tags: []string{"ciorch"}}
+	p.Seed(m)
+	g := NewGate(&Budget{MaxMachines: 1, DailyBudgetUSD: 100}, map[string]machine.Provider{"a": p}, map[string]int{"a": 1}, nil)
+	m.CreatedAt = now.Add(-time.Hour)
+	if _, err := g.ReserveReplacement(t.Context(), "a", m); err == nil || errors.Is(err, ErrCapacity) {
+		t.Errorf("旧 ID 复用不能先删后建: %v", err)
+	}
+}
+
+func TestDeletionSnapshotScopeAndPersistence(t *testing.T) {
+	m := machine.Machine{Scope: "private-scope", ID: "private-id", Pool: "one", CreatedAt: now.Add(-time.Hour), HourlyCost: 1}
+	alias := m
+	alias.Pool = "two"
+	g := NewGate(&Budget{}, nil, nil, nil)
+	if got := g.B.SpentToday(now, []machine.Machine{m, alias}); got != 1 {
+		t.Fatalf("活机多池重复计费: %v", got)
+	}
+	g.RecordDeletion(now, m)
+	data, err := json.Marshal(g.B.Snapshot(now))
+	if err != nil || strings.Contains(string(data), "private-") {
+		t.Fatalf("快照只能存储指纹: %s %v", data, err)
+	}
+	var snap BudgetSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		t.Fatal(err)
+	}
+	g = NewGate(&Budget{}, nil, nil, nil)
+	g.B.Restore(now, snap)
+	g.RecordDeletion(now, alias)
+	if got := g.B.SpentToday(now, []machine.Machine{m, alias}); got != 1 {
+		t.Fatalf("重启后仍须按物理身份去重: %v", got)
 	}
 }
